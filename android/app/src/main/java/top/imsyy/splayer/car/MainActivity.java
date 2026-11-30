@@ -1,11 +1,15 @@
 package top.imsyy.splayer.car;
 
 import com.getcapacitor.BridgeActivity;
+import android.Manifest;
+import android.content.Context;
 import android.content.Intent;
-import android.os.Bundle;
+import android.content.pm.PackageManager;
 import android.os.Build;
+import android.os.Bundle;
 import android.net.Uri;
-import android.provider.Settings;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.core.content.FileProvider;
 import java.io.File;
 import java.io.ByteArrayOutputStream;
@@ -14,9 +18,15 @@ import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CompletableFuture;
 
 public class MainActivity extends BridgeActivity {
+    private static final int OPEN_APK = 7313;
     private CompletableFuture<Object> pluginSelection;
     private CompletableFuture<Object> updateInstallation;
-    private File updateApk;
+    private CompletableFuture<Boolean> downloadPermission;
+    private final ActivityResultLauncher<String> requestDownloadPermission = registerForActivityResult(
+        new ActivityResultContracts.RequestPermission(), granted -> {
+            if (downloadPermission != null) downloadPermission.complete(granted);
+            downloadPermission = null;
+        });
 
     /**
      * 注册唯一的应用桥接，继续使用现有 Vue 入口
@@ -41,73 +51,69 @@ public class MainActivity extends BridgeActivity {
     }
 
     /**
-     * 后台校验 APK，再由系统请求来源授权并安装
+     * 校验 APK 后打开系统默认安装器或存入公共下载目录
      * @param path - 私有更新包路径
      * @param version - 目标版本名称
      * @param sha512 - 原仓库发布摘要
-     * @return 用户取消时返回 false，成功安装会由系统终止旧进程
+     * @param saveApk - 是否保存副本供车机文件管理器打开
+     * @return 保存副本成功时为 true，取消或从安装器返回时为 false
      */
-    CompletableFuture<Object> installUpdate(String path, String version, String sha512) {
-        if (updateInstallation != null) throw new IllegalStateException("已有更新安装窗口");
+    CompletableFuture<Object> installUpdate(String path, String version, String sha512, boolean saveApk) {
+        if (updateInstallation != null || downloadPermission != null) throw new IllegalStateException("已有更新安装窗口");
+        CompletableFuture<Boolean> writable = CompletableFuture.completedFuture(true);
+        if (saveApk && Build.VERSION.SDK_INT < 29
+            && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            writable = new CompletableFuture<>();
+            downloadPermission = writable;
+            try { requestDownloadPermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE); }
+            catch (RuntimeException error) { downloadPermission = null; throw error; }
+        }
+        Context context = getApplicationContext();
+        CompletableFuture<File> prepared = writable.thenApplyAsync(granted -> {
+            if (!granted) return null;
+            try {
+                File apk = UpdateInstaller.verify(context, path, version, sha512);
+                if (saveApk) UpdateInstaller.saveToDownloads(context, apk, version);
+                return apk;
+            } catch (Exception error) { throw new java.util.concurrent.CompletionException(error); }
+        });
+        if (saveApk) return prepared.thenApply(apk -> apk != null);
         CompletableFuture<Object> pending = new CompletableFuture<>();
         updateInstallation = pending;
-        CompletableFuture.supplyAsync(() -> {
-            try { return UpdateInstaller.verify(this, path, version, sha512); }
-            catch (Exception error) { throw new java.util.concurrent.CompletionException(error); }
-        }).whenComplete((apk, error) -> runOnUiThread(() -> {
+        prepared.whenComplete((apk, error) -> runOnUiThread(() -> {
             if (updateInstallation != pending) return;
-            if (error != null) { finishUpdate(false, error); return; }
-            updateApk = apk;
+            if (error != null) { finishUpdate(error); return; }
             try {
-                if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
-                    startActivityForResult(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                        Uri.parse("package:" + getPackageName())), 7312);
-                } else launchUpdateInstaller();
-            } catch (Exception failure) { finishUpdate(false, failure); }
+                Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", apk);
+                Intent intent = new Intent(Intent.ACTION_VIEW).setDataAndType(uri, UpdateInstaller.APK_MIME)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivityForResult(intent, OPEN_APK);
+            } catch (Exception failure) { finishUpdate(failure); }
         }));
         return pending;
     }
 
-    /** 将已校验的 APK 以只读内容 URI 交给系统安装器 */
-    @SuppressWarnings("deprecation")
-    private void launchUpdateInstaller() {
-        Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", updateApk);
-        Intent intent = new Intent(Intent.ACTION_INSTALL_PACKAGE, uri)
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            .putExtra(Intent.EXTRA_RETURN_RESULT, true);
-        startActivityForResult(intent, 7313);
-    }
-
     /**
-     * 释放安装等待，取消时允许重试同一个更新包
-     * @param installed - 系统是否报告安装成功
-     * @param error - 安装或授权错误
+     * 结束系统窗口等待，保留已下载的更新包以便重试
+     * @param error - 校验或启动系统窗口时发生的错误
      */
-    private void finishUpdate(boolean installed, Throwable error) {
+    private void finishUpdate(Throwable error) {
         CompletableFuture<Object> pending = updateInstallation;
         updateInstallation = null;
-        updateApk = null;
         if (pending == null) return;
         if (error != null) pending.completeExceptionally(error);
-        else pending.complete(installed);
+        else pending.complete(false);
     }
 
     /**
-     * 处理更新来源授权、系统安装和插件文件选择结果
+     * 处理默认安装器返回和插件文件选择结果
      * @param request - 请求编号
      * @param result - 选择结果
      * @param data - 文档地址
      */
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request == 7312 && updateInstallation != null) {
-            try {
-                if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) finishUpdate(false, null);
-                else launchUpdateInstaller();
-            } catch (Exception error) { finishUpdate(false, error); }
-            return;
-        }
-        if (request == 7313) { finishUpdate(result == RESULT_OK, null); return; }
+        if (request == OPEN_APK) { finishUpdate(null); return; }
         if (request != 7311 || pluginSelection == null) return;
         CompletableFuture<Object> pending = pluginSelection;
         pluginSelection = null;
@@ -127,7 +133,8 @@ public class MainActivity extends BridgeActivity {
 
     /** 界面销毁时终止文件选择等待，不中断媒体服务 */
     @Override public void onDestroy() {
-        finishUpdate(false, null);
+        finishUpdate(null);
+        if (downloadPermission != null) downloadPermission.complete(false);
         if (pluginSelection != null) pluginSelection.complete(null);
         if (NativePlatform.activity.get() == this) NativePlatform.activity.clear();
         super.onDestroy();

@@ -2,6 +2,7 @@ import type { UpdateEvent, UpdateState } from "@shared/types/update";
 import { toast } from "@/composables/useToast";
 import i18n from "@/i18n";
 import { isAndroid } from "@/platform";
+import { invokeAndroid } from "@/platform/android";
 
 const { t } = i18n.global;
 
@@ -39,6 +40,7 @@ export const useUpdateStore = defineStore("update", () => {
     if (event.notification === "available") dialogOpen.value = true;
     if (event.notification === "downloaded")
       toast.success(t(isAndroid ? "update.apkReadyToast" : "update.readyToast"));
+    if (event.notification === "apkSaved") toast.success(t("update.apkSaved"));
     if (event.notification === "upToDate" && event.manual) toast.success(t("update.upToDate"));
     if (event.notification === "error" && event.manual) toast.error(t("update.failed"));
   };
@@ -81,6 +83,12 @@ export const useUpdateStore = defineStore("update", () => {
       .then(applyState)
       .catch(() => toast.error(t("update.failed")));
   };
+  /** 另存已下载的安卓更新包，完成后由后台通知保存结果 */
+  const saveApk = (): void => {
+    void invokeAndroid<UpdateState>("update:saveApk")
+      .then(applyState)
+      .catch(() => toast.error(t("update.failed")));
+  };
   const openDownloadPage = (): void => void window.api.update.openDownloadPage();
   const openDialog = (): void => {
     dialogOpen.value = true;
@@ -98,6 +106,7 @@ export const useUpdateStore = defineStore("update", () => {
     checkManually,
     download,
     install,
+    saveApk,
     openDownloadPage,
     openDialog,
   };

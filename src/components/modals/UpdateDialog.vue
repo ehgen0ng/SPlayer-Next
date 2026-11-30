@@ -77,13 +77,14 @@ const releaseDateText = computed(() => {
         >
           {{ t("update.goDownload") }}
         </SButton>
-        <SButton
-          v-if="update.phase === 'downloaded' || update.errorSource === 'install'"
-          type="primary"
-          @click="update.install()"
-        >
-          {{ t(isAndroid ? "update.installApk" : "update.installNow") }}
-        </SButton>
+        <template v-if="update.phase === 'downloaded' || update.errorSource === 'install'">
+          <SButton v-if="isAndroid" variant="secondary" @click="update.saveApk()">
+            {{ t("update.saveApk") }}
+          </SButton>
+          <SButton type="primary" @click="update.install()">
+            {{ t(isAndroid ? "update.installApk" : "update.installNow") }}
+          </SButton>
+        </template>
         <SButton v-else-if="update.phase === 'installing'" type="primary" disabled>
           {{ t(isAndroid ? "update.installingApk" : "update.installing") }}
         </SButton>

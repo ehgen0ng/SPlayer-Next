@@ -118,8 +118,41 @@ describe("Android 在线更新", () => {
       "/private/tmp/splayer-test.apk",
       manifest.version,
       manifest.sha512,
+      false,
     );
     expect(service.getAndroidUpdateState().phase).toBe("downloaded");
+  });
+  it("只允许保存已下载的 APK，写入下载目录后通知界面", async () => {
+    const service = await import("./updater");
+    service.registerAndroidUpdater();
+    invoke("update:check", true);
+    await flushPromises();
+    invoke("update:saveApk");
+    expect(mocks.native).toHaveBeenCalledTimes(1);
+    invoke("update:download");
+    await flushPromises();
+    invoke("update:saveApk");
+    expect(service.getAndroidUpdateState().phase).toBe("installing");
+    invoke("update:install");
+    await flushPromises();
+    expect(mocks.native).toHaveBeenCalledTimes(2);
+    expect(service.getAndroidUpdateState().phase).toBe("downloaded");
+    expect(mocks.broadcast.mock.lastCall?.[1].notification).toBeUndefined();
+    mocks.native.mockResolvedValueOnce(true);
+    invoke("update:saveApk");
+    await flushPromises();
+    expect(mocks.native).toHaveBeenLastCalledWith(
+      "android:installUpdate",
+      "/private/tmp/splayer-test.apk",
+      manifest.version,
+      manifest.sha512,
+      true,
+    );
+    expect(mocks.broadcast.mock.lastCall?.[1]).toMatchObject({
+      state: { phase: "downloaded" },
+      notification: "apkSaved",
+    });
+    expect(mocks.download).toHaveBeenCalledOnce();
   });
   it("不下载相同或更低 versionCode 的 APK", async () => {
     mocks.localCode = manifest.versionCode;

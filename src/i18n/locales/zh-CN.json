@@ -1,7 +1,9 @@
 {
   "update": {
     "installApk": "安装更新",
-    "installingApk": "请在系统窗口中完成安装",
+    "installingApk": "正在处理更新包",
+    "saveApk": "保存 APK",
+    "apkSaved": "APK 已保存到下载目录",
     "apkReadyToast": "更新包已下载，可安装更新",
     "dialogTitle": "发现新版本",
     "later": "稍后",

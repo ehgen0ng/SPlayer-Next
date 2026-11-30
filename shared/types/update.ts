@@ -48,7 +48,7 @@ export interface UpdateState {
 
 export interface UpdateEvent {
   state: UpdateState;
-  notification?: "available" | "upToDate" | "downloaded" | "error";
+  notification?: "available" | "upToDate" | "downloaded" | "apkSaved" | "error";
   manual?: boolean;
 }
 

@@ -1,14 +1,23 @@
 package top.imsyy.splayer.car;
 
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.media.MediaScannerConnection;
+import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
+import android.os.FileUtils;
+import android.provider.MediaStore;
 import android.util.Base64;
 import com.getcapacitor.JSObject;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -16,6 +25,8 @@ import org.json.JSONArray;
 
 /** APK 更新只能使用本应用私有缓存，系统安装前校验发布身份 */
 final class UpdateInstaller {
+    static final String APK_MIME = "application/vnd.android.package-archive";
+
     /**
      * 返回实际安装版本与唯一的更新缓存位置
      * @param context - 应用上下文
@@ -61,6 +72,71 @@ final class UpdateInstaller {
             throw new IOException("更新 APK 的签名与当前安装版本不一致");
         }
         return apk;
+    }
+
+    /**
+     * 将已校验的 APK 发布到主存储的公共下载目录
+     * @param context - 应用上下文
+     * @param apk - 私有缓存中的更新包
+     * @param version - 已校验的目标版本名称
+     */
+    @SuppressWarnings("deprecation")
+    static void saveToDownloads(Context context, File apk, String version) throws IOException {
+        String baseName = "SPlayer-Next-" + version.replaceAll("[^a-zA-Z0-9._-]", "_");
+        if (Build.VERSION.SDK_INT < 29) {
+            File downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            File saved = saveToDirectory(apk, downloads, baseName);
+            MediaScannerConnection.scanFile(context, new String[] {saved.getPath()}, new String[] {APK_MIME}, null);
+            return;
+        }
+        ContentResolver resolver = context.getContentResolver();
+        ContentValues values = new ContentValues();
+        values.put(MediaStore.Downloads.DISPLAY_NAME, baseName + ".apk");
+        values.put(MediaStore.Downloads.MIME_TYPE, APK_MIME);
+        values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+        values.put(MediaStore.Downloads.IS_PENDING, 1);
+        Uri destination = resolver.insert(MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values);
+        if (destination == null) throw new IOException("无法在下载目录创建 APK");
+        try {
+            try (FileInputStream input = new FileInputStream(apk);
+                 OutputStream output = resolver.openOutputStream(destination)) {
+                if (output == null) throw new IOException("无法写入下载目录");
+                FileUtils.copy(input, output);
+            }
+            values.clear();
+            values.put(MediaStore.Downloads.IS_PENDING, 0);
+            if (resolver.update(destination, values, null, null) != 1) throw new IOException("无法发布下载的 APK");
+        } catch (IOException | RuntimeException error) {
+            try { resolver.delete(destination, null, null); }
+            catch (RuntimeException cleanup) { error.addSuppressed(cleanup); }
+            throw error;
+        }
+    }
+
+    /**
+     * 在旧版安卓的下载目录写完临时文件后再发布，保留同名文件
+     * @param apk - 已校验的源文件
+     * @param directory - 公共下载目录
+     * @param baseName - 不含扩展名的 APK 文件名
+     * @return 已保存的 APK
+     */
+    static File saveToDirectory(File apk, File directory, String baseName) throws IOException {
+        if (!directory.mkdirs() && !directory.isDirectory()) throw new IOException("无法创建下载目录");
+        File temp = File.createTempFile(".splayer-", ".part", directory);
+        try {
+            try (FileInputStream input = new FileInputStream(apk); FileOutputStream output = new FileOutputStream(temp)) {
+                byte[] buffer = new byte[65536];
+                int count;
+                while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
+            }
+            File target = new File(directory, baseName + ".apk");
+            for (int i = 1; !target.createNewFile(); i++) target = new File(directory, baseName + " (" + i + ").apk");
+            if (temp.renameTo(target)) return target;
+            target.delete();
+            throw new IOException("无法保存下载的 APK");
+        } finally {
+            temp.delete();
+        }
     }
 
     /**

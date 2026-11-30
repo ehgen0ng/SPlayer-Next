@@ -1,7 +1,9 @@
 {
   "update": {
     "installApk": "Install Update",
-    "installingApk": "Complete installation in the system window",
+    "installingApk": "Preparing update",
+    "saveApk": "Save APK",
+    "apkSaved": "APK saved to Downloads",
     "apkReadyToast": "Update downloaded — ready to install",
     "dialogTitle": "New Version Available",
     "later": "Later",

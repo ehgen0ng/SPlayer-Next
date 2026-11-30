@@ -210,10 +210,11 @@ const download = (): UpdateState => {
 };
 
 /**
- * 调起系统安装与未知来源授权，取消安装后保留有效包
+ * 打开默认 APK 安装器或另存已校验的更新包，用户返回后可重试
+ * @param saveApk - 是否保存供车机文件管理器安装的副本
  * @returns 即时安装状态
  */
-const install = (): UpdateState => {
+const install = (saveApk: boolean): UpdateState => {
   if (
     task ||
     !target ||
@@ -227,9 +228,10 @@ const install = (): UpdateState => {
     target.apkPath,
     target.manifest.version,
     target.manifest.sha512,
+    saveApk,
   )
-    .then((installed) => {
-      if (!installed) publish({ phase: "downloaded" });
+    .then((saved) => {
+      publish({ phase: "downloaded" }, saveApk && saved ? "apkSaved" : undefined, true);
     })
     .catch((error) => fail("install", error, true));
   return snapshot();
@@ -286,7 +288,8 @@ export const registerAndroidUpdater = (): void => {
   ipcMain.handle("update:getState", snapshot);
   ipcMain.handle("update:check", (_event, manual) => check(manual === true));
   ipcMain.handle("update:download", download);
-  ipcMain.handle("update:install", install);
+  ipcMain.handle("update:install", () => install(false));
+  ipcMain.handle("update:saveApk", () => install(true));
   ipcMain.handle("update:openDownloadPage", () =>
     invokeNative("shell:openExternal", state.meta?.releaseUrl ?? UPDATE_RELEASES_URL),
   );
