@@ -35,9 +35,11 @@ export const invokeNative = <T>(channel: string, ...args: unknown[]): Promise<T>
   if (pending.size >= 64) return Promise.reject(new Error("原生请求过多"));
   const id = `node:${++sequence}`;
   return new Promise<T>((resolve, reject) => {
-    // 文档选择和安装授权由用户关闭或 Activity 销毁结束
+    // 原生预载可等待当前曲补缓冲，由播放轮次结束或服务销毁显式取消
     const timer =
-      channel === "system:pickPlugin" || channel === "android:installUpdate"
+      channel === "system:pickPlugin" ||
+      channel === "android:installUpdate" ||
+      channel === "android:prepareCandidate"
         ? undefined
         : setTimeout(() => {
             pending.delete(id);

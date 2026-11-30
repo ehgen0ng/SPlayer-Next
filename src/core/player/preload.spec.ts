@@ -98,6 +98,7 @@ vi.mock("@/services/cacheScheduler", () => ({ cancel: vi.fn(), schedule: vi.fn()
 vi.mock("@/services/deviceVolume", () => ({ getDeviceVolume: vi.fn(), setDeviceVolume: vi.fn() }));
 vi.mock("@/services/audioSource", () => ({ resolveTrackSource: mocks.resolve }));
 vi.mock("@/services/nextTrackPreloader", () => ({
+  getPreloadPlaybackIndex: vi.fn(),
   invalidateNextTrackPreload: mocks.invalidate,
   consumePreloadedTrack: mocks.consume,
   peekPreparedTrack: mocks.peek,

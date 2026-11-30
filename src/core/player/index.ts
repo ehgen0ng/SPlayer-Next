@@ -35,9 +35,11 @@ import {
   installNextTrackPreloadWatchers,
   beginPreparedTransition,
   peekPreparedTrack,
+  getPreloadPlaybackIndex,
   finishPreparedTransition,
   scheduleNextTrackPreload,
 } from "@/services/nextTrackPreloader";
+import { playbackFailureAction } from "@shared/utils/playbackQueue";
 import { getNextTrackCandidate } from "./candidate";
 import { installPlayStats, onTrackEnded } from "./stats";
 import { useFavorite } from "@/composables/useFavorite";
@@ -105,8 +107,6 @@ let transitionInFlight = false;
 let lastLoggedTransitionId: string | null = null;
 /** 连续加载失败计数，成功时重置 */
 let consecutiveFailures = 0;
-/** 连续失败硬上限 */
-const MAX_CONSECUTIVE_FAILURES = 5;
 /** 失败后跳下一首的节流延迟（毫秒） */
 const SKIP_ON_ERROR_DELAY_MS = 1000;
 
@@ -122,15 +122,14 @@ const skipOnFailure = async (
   getCurrentToken: () => number,
   autoPlay = true,
 ): Promise<void> => {
-  consecutiveFailures++;
-  if (
-    consecutiveFailures >= MAX_CONSECUTIVE_FAILURES ||
-    (!useStatusStore().fmMode && consecutiveFailures >= queue.queueLength.value)
-  ) {
-    const reachedMax = consecutiveFailures >= MAX_CONSECUTIVE_FAILURES;
+  const action = playbackFailureAction(
+    ++consecutiveFailures,
+    useStatusStore().fmMode ? null : queue.queueLength.value,
+  );
+  if (action !== "next") {
     consecutiveFailures = 0;
     await onQueueEnded();
-    if (reachedMax) {
+    if (action === "limit") {
       handleError(ErrorCode.MAX_CONSECUTIVE_FAILURES);
     }
     return;
@@ -1137,8 +1136,13 @@ export const nextTrack = async (autoPlay = true): Promise<void> => {
     return;
   }
   if (queue.queueLength.value === 0) return;
-  // 到末尾了
-  if (status.playIndex >= queue.queueLength.value - 1) {
+  const preloadedIndex = getPreloadPlaybackIndex();
+  // 随机队尾之前的后继只在重新洗牌后确定，已检查整轮时才停播
+  const reshuffle = preloadedIndex === -1 && status.shuffleMode === "on" && status.playIndex > 0;
+  if (preloadedIndex === -1 && !reshuffle) return onQueueEnded();
+  if (preloadedIndex !== undefined && preloadedIndex >= 0) {
+    status.playIndex = preloadedIndex;
+  } else if (reshuffle || status.playIndex >= queue.queueLength.value - 1) {
     if (status.shuffleMode === "on" && queue.queueLength.value > 1) {
       // 重新洗牌产生新顺序，当前歌在 index 0，从 1 开始避免重复
       queue.shuffleQueue(status.playIndex);
@@ -1191,14 +1195,19 @@ export const trySmartTransition = async (
     remainingWallMs < 1000
   )
     return;
-  const candidate = getNextTrackCandidate({
-    playIndex: status.playIndex,
-    queue: queue.queue.value,
-    fmMode: status.fmMode,
-    skipKeywordsSongs: settings.preset.skipKeywordsSongs,
-    skipTrackKeywords: settings.preset.skipTrackKeywords,
-    shuffleMode: status.shuffleMode,
-  });
+  const preloadedIndex = getPreloadPlaybackIndex();
+  if (preloadedIndex === -1) return;
+  const candidate =
+    preloadedIndex !== undefined
+      ? { index: preloadedIndex, track: queue.queue.value[preloadedIndex] }
+      : getNextTrackCandidate({
+          playIndex: status.playIndex,
+          queue: queue.queue.value,
+          fmMode: status.fmMode,
+          skipKeywordsSongs: settings.preset.skipKeywordsSongs,
+          skipTrackKeywords: settings.preset.skipTrackKeywords,
+          shuffleMode: status.shuffleMode,
+        });
   if (!candidate) return;
   const slot = peekPreparedTrack(candidate.track);
   const autoMix = settings.player.transitionMode === "automix" && slot?.autoMixStartMs != null;

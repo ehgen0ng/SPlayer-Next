@@ -5,10 +5,11 @@ import type { Track } from "@shared/types/player";
 const mocks = vi.hoisted(() => ({
   resolve: vi.fn(),
   postNative: vi.fn(),
+  prepare: vi.fn(),
   events: new Map<string, (value?: string) => void>(),
 }));
 vi.mock("./bridge", () => ({
-  invokeNative: vi.fn(),
+  invokeNative: mocks.prepare,
   postNative: mocks.postNative,
   setInvokeHandler: vi.fn(),
   nativeEvents: {
@@ -157,5 +158,66 @@ describe("车机选源 IPC 入口", () => {
     expect(mocks.resolve.mock.calls.every((args) => args[4].signal.aborted)).toBe(true);
     finish.forEach((done) => done(resolved));
     await Promise.all(cancelled);
+  });
+});
+
+describe("车机后台预缓存队列入口", () => {
+  it.each([
+    [1, 3, "next"],
+    [3, 3, "end"],
+    [5, 10, "limit"],
+    [4, null, "next"],
+    [5, null, "limit"],
+  ])("正式播放连续失败 %s 首、队列长度 %s 时执行 %s", (failures, size, action) => {
+    expect(dispatch("android:playbackFailure", [failures, size])).toBe(action);
+  });
+
+  it("沿原生随机顺序尝试，失败时切歌已有下一个位置，成功立即结束", async () => {
+    mocks.prepare
+      .mockReset()
+      .mockResolvedValueOnce(2)
+      .mockResolvedValueOnce(0)
+      .mockResolvedValueOnce(null);
+    dispatch("android:preloadQueue", ["round", 0, 5, 3, 4]);
+    await flushPromises();
+    expect(mocks.prepare.mock.calls).toEqual([
+      ["android:prepareCandidate", "round", 3, 4],
+      ["android:prepareCandidate", "round", 4, 2],
+      ["android:prepareCandidate", "round", 2, -1],
+    ]);
+  });
+
+  it("超过五次失败仍顺延，循环列表走完一轮就停", async () => {
+    mocks.prepare
+      .mockReset()
+      .mockImplementation((_channel, _round, _index, fallback: number) => (fallback + 1) % 30);
+    dispatch("android:preloadQueue", ["round", 0, 30, 1, 2]);
+    await flushPromises();
+    expect(mocks.prepare.mock.calls.map((call) => call[2])).toEqual(
+      Array.from({ length: 29 }, (_, i) => i + 1),
+    );
+    expect(mocks.prepare.mock.lastCall?.[3]).toBe(-1);
+  });
+
+  it.each([
+    [1, 0, 0],
+    [0, -1, -1],
+    [4, -1, -1],
+  ])("队列长度 %s 且无候选时不调用原生预载", async (size, first, following) => {
+    mocks.prepare.mockReset();
+    dispatch("android:preloadQueue", ["round", 0, size, first, following]);
+    await flushPromises();
+    expect(mocks.prepare).not.toHaveBeenCalled();
+  });
+
+  it("到顺序队尾或收到原生取消时不再调用下一首", async () => {
+    mocks.prepare.mockReset().mockResolvedValueOnce(-1).mockResolvedValueOnce(null);
+    dispatch("android:preloadQueue", ["end", 1, 4, 3, -1]);
+    dispatch("android:preloadQueue", ["cancel", 0, 4, 1, 2]);
+    await flushPromises();
+    expect(mocks.prepare.mock.calls).toEqual([
+      ["android:prepareCandidate", "end", 3, -1],
+      ["android:prepareCandidate", "cancel", 1, 2],
+    ]);
   });
 });

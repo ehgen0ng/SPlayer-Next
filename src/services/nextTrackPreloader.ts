@@ -7,6 +7,7 @@ import type { ResolvedTrackSource } from "@/services/audioSource";
 import { resolveTrackSource } from "@/services/audioSource";
 import { getQualityLevel } from "@/utils/quality";
 import { isPlatform } from "@shared/types/platform";
+import { preloadQueue } from "@shared/utils/playbackQueue";
 import { getNextTrackCandidate } from "@/core/player/candidate";
 import { invalidatePreloadedLyric, preloadLyricForTrack } from "@/services/lyric/preload";
 import { useStatusStore } from "@/stores/status";
@@ -36,7 +37,15 @@ let nativePreloadId: string | null = null;
 let preloadAbort: AbortController | null = null;
 let preloadCompletion: Promise<void> | null = null;
 let cachedResult: NextTrackPreloadResult | null = null;
-let currentContextKey: string | null = null;
+/** 当前播放轮次只持有已有队列引用和一个候选位置 */
+let round: {
+  queue: readonly Track[];
+  anchor: number;
+  first: Track;
+  key: string;
+  index: number;
+  failed: boolean;
+} | null = null;
 let pendingCover: HTMLImageElement | null = null;
 let transitionPreparedId: string | null = null;
 let stopContextWatch: (() => void) | null = null;
@@ -63,6 +72,11 @@ const buildContextKey = (track: Track): string => {
     track.cueAudioPath ?? "",
     track.cueStartMs ?? "",
     track.cueEndMs ?? "",
+    settings.system.cache.songCache.enabled,
+    settings.system.cache.songCache.cacheStreaming,
+    status.shuffleMode,
+    settings.preset.skipKeywordsSongs,
+    JSON.stringify(settings.preset.skipTrackKeywords),
     settings.player.songLevel,
     settings.player.preferPluginSource,
     settings.player.verifySourceArtist,
@@ -112,20 +126,44 @@ const preloadCover = async (url: string): Promise<void> => {
 /**
  * 作废当前的预载缓存
  */
-export const invalidateNextTrackPreload = (): void => {
+const clearPreloadAttempt = (): void => {
   currentToken++;
   preloadAbort?.abort();
   preloadAbort = null;
-  preloadCompletion = null;
   if (nativePreloadId) void window.api.player.cancelPrepared(nativePreloadId).catch(console.warn);
   nativePreloadId = null;
   cachedResult = null;
-  currentContextKey = null;
   if (pendingCover) {
     pendingCover.src = "";
     pendingCover = null;
   }
   invalidatePreloadedLyric();
+};
+
+/** 作废当前播放轮次和它持有的后台任务 */
+export const invalidateNextTrackPreload = (): void => {
+  round = null;
+  preloadCompletion = null;
+  clearPreloadAttempt();
+};
+
+/**
+ * 读取失败顺延后的正式切歌位置，整轮失败时返回 -1
+ * @returns 当前播放上下文没有预载失败记录时返回 undefined
+ */
+export const getPreloadPlaybackIndex = (): number | undefined => {
+  if (!round?.failed) return undefined;
+  const status = useStatusStore();
+  const settings = useSettingsStore();
+  if (
+    !settings.player.preloadNextTrack ||
+    status.fmMode ||
+    status.playIndex !== round.anchor ||
+    queue.queue.value !== round.queue ||
+    buildContextKey(round.first) !== round.key
+  )
+    return undefined;
+  return round.index;
 };
 
 /**
@@ -169,7 +207,7 @@ export const consumePreloadedTrack = (track: Track): NextTrackPreloadResult | nu
   preloadCompletion = null;
   currentToken++;
   cachedResult = null;
-  currentContextKey = null;
+  round = null;
   return result;
 };
 
@@ -205,7 +243,9 @@ export const beginPreparedTransition = (
     positionMs < prepared.autoMixStartMs - AUTOMIX_ARM_LEAD_MS
   )
     return null;
+  const activeRound = round;
   const result = consumePreloadedTrack(track);
+  round = activeRound;
   if (!result?.preparedId) return null;
   transitionPreparedId = result.preparedId;
   return result;
@@ -221,7 +261,8 @@ export const finishPreparedTransition = (id: string, rejected?: NextTrackPreload
   transitionPreparedId = null;
   if (rejected && !rejected.cacheLeaseId) {
     cachedResult = { ...rejected, preparedId: undefined, autoMixStartMs: undefined };
-    currentContextKey = rejected.contextKey;
+  } else {
+    round = null;
   }
   void window.api.player.cancelPrepared(id).catch(console.warn);
   scheduleNextTrackPreload();
@@ -249,138 +290,160 @@ export const scheduleNextTrackPreload = (): void => {
     invalidateNextTrackPreload();
     return;
   }
-  const candidateResult = getNextTrackCandidate({
+  const context = {
     playIndex: status.playIndex,
     queue: queue.queue.value,
     fmMode: status.fmMode,
     skipKeywordsSongs: settings.preset.skipKeywordsSongs,
     skipTrackKeywords: settings.preset.skipTrackKeywords,
     shuffleMode: status.shuffleMode,
-  });
-
-  if (!candidateResult) {
-    invalidateNextTrackPreload();
-    return;
-  }
-
-  const candidateTrack = candidateResult.track;
+  };
+  const first = getNextTrackCandidate(context);
   if (
-    candidateTrack.source !== "local" &&
-    (!settings.system.cache.songCache.enabled || !settings.system.cache.songCache.cacheStreaming)
+    !first ||
+    (first.track.source !== "local" &&
+      (!settings.system.cache.songCache.enabled || !settings.system.cache.songCache.cacheStreaming))
   ) {
     invalidateNextTrackPreload();
     return;
   }
-  const contextKey = buildContextKey(candidateTrack);
-  // 上下文指纹一致且已有缓存，避免重复触发
-  if (cachedResult && cachedResult.contextKey === contextKey) {
-    preloadLyricForTrack(candidateTrack);
-    return;
-  }
-
-  // 避免在异步生成过程中重复调度同一 contextKey
-  if (currentContextKey === contextKey && !cachedResult) {
-    preloadLyricForTrack(candidateTrack);
+  const key = buildContextKey(first.track);
+  if (
+    round &&
+    round.queue === context.queue &&
+    round.anchor === context.playIndex &&
+    round.key === key
+  ) {
+    const target = context.queue[round.index];
+    if (target) preloadLyricForTrack(target);
     return;
   }
 
   invalidateNextTrackPreload();
-  preloadLyricForTrack(candidateTrack);
-  const token = ++currentToken;
-  const id = crypto.randomUUID();
-  const abort = new AbortController();
-  preloadAbort = abort;
-  nativePreloadId = id;
-  currentContextKey = contextKey;
-  cachedResult = null;
+  const active = {
+    queue: context.queue,
+    anchor: context.playIndex,
+    first: first.track,
+    key,
+    index: first.index,
+    failed: false,
+  };
+  round = active;
+  preloadCompletion = preloadQueue(
+    active.anchor,
+    context.queue.length,
+    {
+      index: first.index,
+      following: getNextTrackCandidate(context, first.index)?.index ?? -1,
+    },
+    async (index, fallback) => {
+      if (round !== active) return null;
+      const candidateTrack = context.queue[index];
+      if (
+        candidateTrack.source !== "local" &&
+        (!settings.system.cache.songCache.enabled ||
+          !settings.system.cache.songCache.cacheStreaming)
+      )
+        return null;
+      const contextKey = buildContextKey(candidateTrack);
+      preloadLyricForTrack(candidateTrack);
+      const token = ++currentToken;
+      const id = crypto.randomUUID();
+      const abort = new AbortController();
+      preloadAbort = abort;
+      nativePreloadId = id;
+      /** 只把本轮已确认的失败交给共享遍历，迟到结果按取消处理 */
+      const onUnavailable = (): number | null => {
+        if (round !== active || token !== currentToken) return null;
+        clearPreloadAttempt();
+        active.failed = true;
+        active.index = fallback;
+        return fallback < 0 ? -1 : (getNextTrackCandidate(context, fallback)?.index ?? -1);
+      };
+      try {
+        if (candidateTrack.cover) {
+          void preloadCover(candidateTrack.cover);
+        }
+        // 音源预拉取
+        let source = await resolveTrackSource(candidateTrack, {
+          waitForAll: true,
+          silent: true,
+          signal: abort.signal,
+        });
+        if (token !== currentToken) return null;
+        if (!source) return onUnavailable();
 
-  preloadCompletion = (async () => {
-    try {
-      if (candidateTrack.cover) {
-        void preloadCover(candidateTrack.cover);
-      }
-      // 音源预拉取
-      let source = await resolveTrackSource(candidateTrack, {
-        waitForAll: true,
-        silent: true,
-        signal: abort.signal,
-      });
-      if (token !== currentToken) return;
-      if (!source) {
-        invalidateNextTrackPreload();
-        return;
-      }
-
-      cachedResult = { trackId: candidateTrack.id, source, contextKey };
-      if (source.cacheRequest) {
-        const cachedPath = await source.cacheRequest(
-          id,
-          abort.signal,
-          source.verifiedQuality ? getQualityLevel(source.verifiedQuality) : undefined,
-          isPlatform(candidateTrack.source),
-        );
-        if (token !== currentToken) return;
-        if (cachedPath)
-          source = {
-            ...source,
-            source: cachedPath,
-            fromCache: true,
-            provider: "cache",
-            cacheRequest: undefined,
+        cachedResult = { trackId: candidateTrack.id, source, contextKey };
+        if (source.cacheRequest) {
+          const cachedPath = await source.cacheRequest(
+            id,
+            abort.signal,
+            source.verifiedQuality ? getQualityLevel(source.verifiedQuality) : undefined,
+            isPlatform(candidateTrack.source),
+          );
+          if (token !== currentToken) return null;
+          if (cachedPath)
+            source = {
+              ...source,
+              source: cachedPath,
+              fromCache: true,
+              provider: "cache",
+              cacheRequest: undefined,
+            };
+          cachedResult = {
+            trackId: candidateTrack.id,
+            source,
+            contextKey,
+            cacheLeaseId: source.source.startsWith("cache-stream://") ? id : undefined,
           };
+        }
+        let preparedId: string | undefined;
+        let autoMixStartMs: number | undefined;
+        if (source.provider === "local" || source.provider === "download" || source.fromCache) {
+          const result = await window.api.player.prepareNext(
+            id,
+            source.source,
+            candidateTrack.cueStartMs,
+            settings.player.transitionMode !== "none"
+              ? settings.player.transitionPreference
+              : undefined,
+            settings.player.transitionMode === "automix"
+              ? { mode: "automix", endMs: candidateTrack.cueEndMs }
+              : undefined,
+          );
+          if (token !== currentToken) return null;
+          if (result.ready) preparedId = id;
+          autoMixStartMs = result.autoMixStartMs;
+        }
+        if (!preparedId && source.source.startsWith("cache-stream://")) {
+          return onUnavailable();
+        }
+        if (!preparedId) {
+          await window.api.player.cancelPrepared(id);
+          if (token !== currentToken) return null;
+          nativePreloadId = null;
+        }
         cachedResult = {
           trackId: candidateTrack.id,
           source,
           contextKey,
+          preparedId,
           cacheLeaseId: source.source.startsWith("cache-stream://") ? id : undefined,
+          autoMixStartMs,
         };
+        return null;
+      } catch (err) {
+        if (token !== currentToken) return null;
+        console.warn("[player:preload] 下一曲预载失败", {
+          trackId: candidateTrack.id,
+          title: candidateTrack.title,
+          error: err,
+        });
+        return onUnavailable();
       }
-      let preparedId: string | undefined;
-      let autoMixStartMs: number | undefined;
-      if (source.provider === "local" || source.provider === "download" || source.fromCache) {
-        const result = await window.api.player.prepareNext(
-          id,
-          source.source,
-          candidateTrack.cueStartMs,
-          settings.player.transitionMode !== "none"
-            ? settings.player.transitionPreference
-            : undefined,
-          settings.player.transitionMode === "automix"
-            ? { mode: "automix", endMs: candidateTrack.cueEndMs }
-            : undefined,
-        );
-        if (token !== currentToken) return;
-        if (result.ready) preparedId = id;
-        autoMixStartMs = result.autoMixStartMs;
-      }
-      if (!preparedId && source.source.startsWith("cache-stream://")) {
-        invalidateNextTrackPreload();
-        return;
-      }
-      if (!preparedId) {
-        await window.api.player.cancelPrepared(id);
-        if (token !== currentToken) return;
-        nativePreloadId = null;
-      }
-      cachedResult = {
-        trackId: candidateTrack.id,
-        source,
-        contextKey,
-        preparedId,
-        cacheLeaseId: source.source.startsWith("cache-stream://") ? id : undefined,
-        autoMixStartMs,
-      };
-    } catch (err) {
-      if (token !== currentToken) return;
-      console.warn("[player:preload] 下一曲预载失败", {
-        trackId: candidateTrack.id,
-        title: candidateTrack.title,
-        error: err,
-      });
-      invalidateNextTrackPreload();
-    }
-  })().finally(() => {
-    if (token === currentToken) preloadCompletion = null;
+    },
+  ).finally(() => {
+    if (round === active) preloadCompletion = null;
   });
 };
 

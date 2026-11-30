@@ -50,6 +50,7 @@ vi.mock("localforage", () => ({
 vi.mock("./fm", () => ({}));
 vi.mock("./stats", () => ({ installPlayStats: vi.fn(), onTrackEnded: vi.fn() }));
 vi.mock("@/services/nextTrackPreloader", () => ({
+  getPreloadPlaybackIndex: vi.fn(),
   consumePreloadedTrack: mocks.consume,
   invalidateNextTrackPreload: vi.fn(),
   scheduleNextTrackPreload: vi.fn(),

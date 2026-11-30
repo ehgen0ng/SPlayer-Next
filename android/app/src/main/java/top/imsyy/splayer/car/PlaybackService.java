@@ -247,18 +247,32 @@ public final class PlaybackService extends MediaSessionService {
              * @param error - 原生播放错误
              */
             @Override public void onPlayerError(PlaybackException error) {
+                if (player.getPlayerError() != error) return;
                 if (preloader.skipKnownUnavailable()) return;
                 MediaItem current = player.getCurrentMediaItem();
-                NodeRuntime.publish("android:error", error.getMessage());
                 if (current == null) return;
                 if (!current.mediaId.equals(retriedMediaId)) {
                     retriedMediaId = current.mediaId;
                     resolver.invalidate(current.localConfiguration.customCacheKey);
                     player.prepare();
-                } else if (++consecutiveFailures < Math.min(5, player.getMediaItemCount())) {
-                    player.seekToNextMediaItem();
-                    player.prepare();
-                } else player.pause();
+                    return;
+                }
+                boolean autoPlay = player.getPlayWhenReady();
+                Object size = mode.equals("fm") ? JSONObject.NULL : player.getMediaItemCount();
+                NodeRuntime.invoke("android:playbackFailure", new JSONArray().put(++consecutiveFailures).put(size))
+                    .whenComplete((action, failure) -> main.post(() -> {
+                        if (session == null || player.getPlayerError() != error
+                            || !current.equals(player.getCurrentMediaItem()) || player.getPlayWhenReady() != autoPlay) return;
+                        int next = preloader.nextPlayableIndex();
+                        if (failure == null && "next".equals(action) && next != C.INDEX_UNSET) {
+                            player.seekTo(next, 0);
+                            player.prepare();
+                        } else {
+                            consecutiveFailures = 0;
+                            player.pause();
+                            NodeRuntime.publish("android:error", error.getMessage());
+                        }
+                    }));
             }
         });
         Intent launch = new Intent(this, MainActivity.class);
@@ -476,6 +490,9 @@ public final class PlaybackService extends MediaSessionService {
                             if (error != null) future.completeExceptionally(error); else future.complete(value);
                         });
                         return;
+                    case "android:prepareCandidate":
+                        preloader.prepare(args.getString(0), args.getInt(1), args.getInt(2), future);
+                        return;
                     case "android:snapshot": result = snapshot(); break;
                     case "android:queue": result = entries(); break;
                     case "android:getQueue": {
@@ -692,6 +709,7 @@ public final class PlaybackService extends MediaSessionService {
         NodeRuntime.setNativeHandler(null);
         preloader.release();
         session.release();
+        session = null;
         player.release();
         cache.cache.release();
         platform.close();

@@ -54,6 +54,8 @@ const mocks = vi.hoisted(() => {
     play: vi.fn(),
     pause: vi.fn(),
     stopAfterEnd: false,
+    preloadIndex: vi.fn(),
+    shuffleQueue: vi.fn(),
     fmStart: vi.fn(),
     fmNext: vi.fn(),
     transition: vi.fn(),
@@ -84,9 +86,11 @@ vi.mock("@/stores/queue", () => ({
     },
   },
   updateQueueTracks: vi.fn(),
+  shuffleQueue: mocks.shuffleQueue,
 }));
 vi.mock("@/services/audioSource", () => ({ resolveTrackSource: mocks.resolve }));
 vi.mock("@/services/nextTrackPreloader", () => ({
+  getPreloadPlaybackIndex: mocks.preloadIndex,
   consumePreloadedTrack: () => null,
   peekPreparedTrack: () => null,
   invalidateNextTrackPreload: vi.fn(),
@@ -135,6 +139,7 @@ beforeEach(() => {
     fmMode: false,
     repeatMode: "list",
     trackLoading: false,
+    shuffleMode: "off",
     currentSource: null,
     duration: 10000,
   });
@@ -292,6 +297,31 @@ describe("单曲失败自动跳曲", () => {
     expect(mocks.play).not.toHaveBeenCalled();
     expect(mocks.status.state).toBe("idle");
   });
+  it.each(["手动下一首", "自然播完"])("%s 直接切入后台顺延的歌曲", async (action) => {
+    mocks.preloadIndex.mockReturnValueOnce(2);
+    if (action === "自然播完") await (await import("./events")).handleEvent({ type: "ended" });
+    else await (await import("./index")).nextTrack();
+    expect(mocks.status.playIndex).toBe(2);
+    expect(mocks.media.track?.id).toBe("third");
+    expect(mocks.load).toHaveBeenCalledOnce();
+  });
+
+  it("随机播放只走完剩余队尾时，正式切歌沿用队列原有的重新洗牌", async () => {
+    mocks.status.shuffleMode = "on";
+    mocks.status.playIndex = 1;
+    mocks.preloadIndex.mockReturnValueOnce(-1);
+    await (await import("./index")).nextTrack();
+    expect(mocks.shuffleQueue).toHaveBeenCalledWith(1);
+    expect(mocks.load).toHaveBeenCalledOnce();
+  });
+
+  it("预载一轮全部失败，曲尾停止且不重新加载失败歌曲", async () => {
+    mocks.preloadIndex.mockReturnValueOnce(-1);
+    await (await import("./events")).handleEvent({ type: "ended" });
+    expect(mocks.status.state).toBe("stopped");
+    expect(mocks.load).not.toHaveBeenCalled();
+  });
+
   it.each([ErrorCode.NETEASE_UNAVAILABLE, ErrorCode.NO_PLUGIN_AVAILABLE, ErrorCode.FILE_NOT_FOUND])(
     "%s 遇到迟到的停止通知仍自动播放下一首",
     async (error) => {

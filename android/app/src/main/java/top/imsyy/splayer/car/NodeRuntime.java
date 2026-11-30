@@ -206,7 +206,11 @@ public final class NodeRuntime {
                     if (eventListener != null) eventListener.accept(message);
                 } else if (type.equals("invoke")) {
                     String id = message.getString("id");
-                    if (nativeHandler == null) throw new IllegalStateException("原生服务尚未就绪");
+                    if (nativeHandler == null) {
+                        sendToNode(new JSONObject().put("type", "result").put("id", id)
+                            .put("error", "原生服务尚未就绪").toString());
+                        return;
+                    }
                     nativeHandler.invoke(message.getString("channel"), message.getJSONArray("args"))
                         .whenComplete((value, error) -> {
                             try {

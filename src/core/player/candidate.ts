@@ -20,29 +20,25 @@ export interface CandidateResult {
 /**
  * 计算下一首预载候选 Track
  * @param ctx - 计算上下文
+ * @param from - 从该候选之后继续查找，默认从当前播放位置开始
  * @returns 候选 Track 及位置，不存在则返回 null
  */
-export const getNextTrackCandidate = (ctx: CandidateContext): CandidateResult | null => {
+export const getNextTrackCandidate = (
+  ctx: CandidateContext,
+  from = ctx.playIndex,
+): CandidateResult | null => {
   if (ctx.fmMode) return null;
   const len = ctx.queue.length;
   if (len <= 1) return null;
-  // 随机模式到达队尾时不缓存
-  if (ctx.shuffleMode === "on" && ctx.playIndex >= len - 1) return null;
 
-  let candidateIndex = (ctx.playIndex + 1) % len;
-  let count = 0;
-
-  while (count < len) {
-    // 随机模式跨过队尾不缓存
-    if (ctx.shuffleMode === "on" && candidateIndex >= len) return null;
-    const track = ctx.queue[candidateIndex];
-    if (track) {
-      if (!ctx.skipKeywordsSongs || !shouldSkipKeywordTrack(track, ctx.skipTrackKeywords)) {
-        return { track, index: candidateIndex };
-      }
+  let index = from;
+  for (let visited = 0; visited < len; visited++) {
+    index = ctx.shuffleMode === "on" ? index + 1 : (index + 1) % len;
+    if (index >= len || index === ctx.playIndex) return null;
+    const track = ctx.queue[index];
+    if (!ctx.skipKeywordsSongs || !shouldSkipKeywordTrack(track, ctx.skipTrackKeywords)) {
+      return { track, index };
     }
-    candidateIndex = ctx.shuffleMode === "on" ? candidateIndex + 1 : (candidateIndex + 1) % len;
-    count++;
   }
 
   return null;

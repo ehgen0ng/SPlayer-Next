@@ -18,6 +18,7 @@ import { trackSchema } from "@main/services/music";
 import { z } from "zod/v4";
 import { invokeNative, postNative, setInvokeHandler } from "./bridge";
 import { dispatch, ipcMain } from "./runtime/ipc";
+import { playbackFailureAction, preloadQueue } from "@shared/utils/playbackQueue";
 import { applyPlaybackSnapshot } from "./playerControl";
 import { resolvePlaybackSource } from "./source";
 import { initNativeHistory } from "./history";
@@ -97,6 +98,17 @@ const start = async (): Promise<void> => {
       z.string().parse(requestId),
       z.boolean().default(false).parse(waitForAll),
     ),
+  );
+  ipcMain.handle(
+    "android:preloadQueue",
+    (_event, round: string, anchor: number, size: number, first: number, following: number) => {
+      void preloadQueue(anchor, size, { index: first, following }, (index, fallback) =>
+        invokeNative<number | null>("android:prepareCandidate", round, index, fallback),
+      ).catch((error) => coreLog.warn("车机预载中断", error));
+    },
+  );
+  ipcMain.handle("android:playbackFailure", (_event, failures: number, size: number | null) =>
+    playbackFailureAction(failures, size),
   );
   ipcMain.handle("android:initialize", async () => {
     const status = await invokeNative<AndroidPlaybackSnapshot>("android:snapshot");

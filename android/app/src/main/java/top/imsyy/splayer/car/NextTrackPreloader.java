@@ -20,8 +20,10 @@ import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.function.IntPredicate;
-import java.util.function.IntUnaryOperator;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 /** 按原生队列逐首寻找可预载音源，失败记录仅保留到本轮播放上下文结束 */
 @UnstableApi
@@ -33,9 +35,12 @@ final class NextTrackPreloader implements Player.Listener, PreloadManagerListene
     private final Set<String> unavailable = new HashSet<>();
     private boolean enabled;
     private boolean released;
-    private int generation;
-    private int cursor;
-    private String anchorId = "";
+    private String generation = UUID.randomUUID().toString();
+    private boolean started;
+    private boolean submitted;
+    private int playableIndex = C.INDEX_UNSET;
+    private int fallbackIndex = C.INDEX_UNSET;
+    @Nullable private CompletableFuture<Object> pending;
     @Nullable private MediaItem target;
 
     /**
@@ -82,14 +87,17 @@ final class NextTrackPreloader implements Player.Listener, PreloadManagerListene
 
     /** 清除旧队列和旧设置的预载结果，用户主动选歌时允许重新尝试 */
     void reset() {
-        generation++;
+        generation = UUID.randomUUID().toString();
+        if (pending != null) pending.complete(JSONObject.NULL);
+        pending = null;
+        started = false;
+        submitted = false;
+        playableIndex = C.INDEX_UNSET;
+        fallbackIndex = C.INDEX_UNSET;
         manager.reset();
         unavailable.clear();
         resolver.clearPreloadFailures();
         target = null;
-        MediaItem current = player.getCurrentMediaItem();
-        anchorId = current == null ? "" : current.mediaId;
-        cursor = player.getCurrentMediaItemIndex();
     }
 
     /** 从更新后的播放上下文开始新一轮预载 */
@@ -98,58 +106,69 @@ final class NextTrackPreloader implements Player.Listener, PreloadManagerListene
         advance();
     }
 
-    /** 当前播放缓冲充足后，沿真实播放顺序预载下一首尚未失败的歌曲 */
+    /** 当前播放缓冲充足后启动共享策略，或投递它选定的单个原生任务 */
     private void advance() {
-        if (released || !enabled || target != null || player.getPlaybackState() != Player.STATE_READY
+        if (released || !enabled || player.getPlaybackState() != Player.STATE_READY
             || player.isLoading() || player.getCurrentMediaItem() == null) return;
-        Timeline timeline = player.getCurrentTimeline();
+        if (!started) {
+            started = true;
+            String version = generation;
+            int anchor = player.getCurrentMediaItemIndex();
+            int first = following(anchor);
+            NodeRuntime.invoke("android:preloadQueue", new JSONArray().put(version).put(anchor)
+                .put(player.getMediaItemCount()).put(first).put(following(first)))
+                .whenComplete((value, error) -> {
+                    if (error != null) handler.post(() -> {
+                        if (!version.equals(generation) || released) return;
+                        started = false;
+                        android.util.Log.w("SPlayer", "启动后台预载失败", error);
+                    });
+                });
+        } else if (pending != null && !submitted && target != null) {
+            submitted = true;
+            manager.addMediaItems(List.of(target), List.of(playableIndex));
+        }
+    }
+
+    /**
+     * 从原生队列读取一个真实后继，保留 Media3 的随机与循环顺序
+     * @param index - 当前队列位置或队尾标记
+     * @return 下一位置或 INDEX_UNSET
+     */
+    private int following(int index) {
+        if (index == C.INDEX_UNSET) return C.INDEX_UNSET;
         int repeat = player.getRepeatMode() == Player.REPEAT_MODE_ONE
             ? Player.REPEAT_MODE_OFF : player.getRepeatMode();
-        int next = nextIndex(cursor, timeline.getWindowCount(),
-            index -> timeline.getNextWindowIndex(index, repeat, player.getShuffleModeEnabled()),
-            index -> {
-                String id = player.getMediaItemAt(index).mediaId;
-                return id.equals(anchorId) || unavailable.contains(id);
-            });
-        if (next == C.INDEX_UNSET) return;
-        cursor = next;
-        target = player.getMediaItemAt(next);
-        manager.addMediaItems(List.of(target), List.of(next));
+        return player.getCurrentTimeline().getNextWindowIndex(index, repeat, player.getShuffleModeEnabled());
     }
 
     /**
-     * 从给定位置继续扫描，循环队列最多经过每个位置一次
-     * @param from - 本轮已处理的位置
-     * @param count - 队列长度，作为自然终点而非固定尝试次数
-     * @param next - 原生队列的顺序或随机后继
-     * @param unavailable - 本轮不能选择的位置
-     * @return 下一候选位置，没有候选时返回 INDEX_UNSET
+     * 准备共享策略选定的候选，保存其失败时应切入的位置
+     * @param version - 发起请求的播放轮次
+     * @param index - 候选位置
+     * @param fallback - 本首失败后的切歌位置
+     * @param completion - 成功或取消返回空，失败返回后备曲目的后继
      */
-    static int nextIndex(int from, int count, IntUnaryOperator next, IntPredicate unavailable) {
-        int index = from;
-        for (int visited = 0; visited < count; visited++) {
-            index = next.applyAsInt(index);
-            if (index == C.INDEX_UNSET || index == from) return C.INDEX_UNSET;
-            if (!unavailable.test(index)) return index;
+    void prepare(String version, int index, int fallback, CompletableFuture<Object> completion) {
+        if (released || !generation.equals(version) || !started || pending != null
+            || index < 0 || index >= player.getMediaItemCount()) {
+            completion.complete(JSONObject.NULL);
+            return;
         }
-        return C.INDEX_UNSET;
+        playableIndex = index;
+        fallbackIndex = fallback;
+        target = player.getMediaItemAt(index);
+        pending = completion;
+        submitted = false;
+        advance();
     }
 
     /**
-     * 手动下一首和自动跳过共用本轮失败记录，不改变队列内容
-     * @return 下一可尝试位置，整轮均不可用时返回 INDEX_UNSET
+     * 读取当前轮次已顺延的位置，未遇到预载失败时遵循普通切歌
+     * @return 下一可尝试的位置或 INDEX_UNSET
      */
     int nextPlayableIndex() {
-        if (unavailable.isEmpty()) return player.getNextMediaItemIndex();
-        Timeline timeline = player.getCurrentTimeline();
-        int repeat = player.getRepeatMode() == Player.REPEAT_MODE_ONE
-            ? Player.REPEAT_MODE_OFF : player.getRepeatMode();
-        return nextIndex(player.getCurrentMediaItemIndex(), timeline.getWindowCount(),
-            index -> timeline.getNextWindowIndex(index, repeat, player.getShuffleModeEnabled()),
-            index -> {
-                String id = player.getMediaItemAt(index).mediaId;
-                return id.equals(anchorId) || unavailable.contains(id);
-            });
+        return unavailable.isEmpty() ? player.getNextMediaItemIndex() : playableIndex;
     }
 
     /**
@@ -173,10 +192,13 @@ final class NextTrackPreloader implements Player.Listener, PreloadManagerListene
      * @param item - 已完成的候选
      */
     @Override public void onCompleted(MediaItem item) {
-        int version = generation;
+        String version = generation;
         handler.post(() -> {
-            if (!released && version == generation && target != null && target.mediaId.equals(item.mediaId))
-                manager.reset();
+            if (released || !generation.equals(version) || pending == null || target == null
+                || !target.mediaId.equals(item.mediaId)) return;
+            manager.reset();
+            pending.complete(JSONObject.NULL);
+            pending = null;
         });
     }
 
@@ -185,15 +207,17 @@ final class NextTrackPreloader implements Player.Listener, PreloadManagerListene
      * @param error - 失败曲目及原因
      */
     @Override public void onError(PreloadException error) {
-        int version = generation;
+        String version = generation;
         handler.post(() -> {
-            if (released || version != generation || target == null
+            if (released || !generation.equals(version) || pending == null || target == null
                 || !target.mediaId.equals(error.mediaItem.mediaId)) return;
             unavailable.add(target.mediaId);
             resolver.markPreloadFailure(target.localConfiguration.customCacheKey);
             manager.reset();
             target = null;
-            advance();
+            playableIndex = fallbackIndex;
+            pending.complete(following(fallbackIndex));
+            pending = null;
         });
     }
 
@@ -207,13 +231,15 @@ final class NextTrackPreloader implements Player.Listener, PreloadManagerListene
     }
 
     /**
-     * 自然切入失败项时保留记录，交由错误事件顺延；主动选择开始新一轮
+     * 自然切入已知失败项时直接顺延，显式点播由调用方先清除旧轮次
      * @param item - 当前曲目
      * @param reason - 切歌原因
      */
     @Override public void onMediaItemTransition(@Nullable MediaItem item, int reason) {
-        if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && item != null
-            && unavailable.contains(item.mediaId)) return;
+        if (item != null && unavailable.contains(item.mediaId)) {
+            skipKnownUnavailable();
+            return;
+        }
         restart();
     }
 
@@ -249,11 +275,9 @@ final class NextTrackPreloader implements Player.Listener, PreloadManagerListene
     /** 结束服务时取消预载并释放工作线程，清除当前轮次的失败记录 */
     void release() {
         released = true;
-        generation++;
+        reset();
         handler.removeCallbacksAndMessages(null);
         player.removeListener(this);
         manager.release();
-        unavailable.clear();
-        resolver.clearPreloadFailures();
     }
 }
