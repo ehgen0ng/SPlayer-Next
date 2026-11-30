@@ -28,6 +28,7 @@ import type { TagEditRequest } from "@shared/types/tagEditor";
 import type { UpdateEvent } from "@shared/types/update";
 import type { CloudUploadProgress } from "@shared/types/cloudUpload";
 import type { MusicCommentQuery } from "@shared/types/comment";
+import type { LyricsApi } from "@shared/types/lyrics";
 import type { AiModelSaveInput } from "@shared/types/ai";
 import type { DesktopLyricUnlockButtonBounds, TaskbarLyricLayoutEvent } from "@shared/types/window";
 import type {
@@ -603,12 +604,61 @@ export const createAppApi = (
         subscribe<CloudUploadProgress>("cloud:upload-progress", callback),
     },
     lyrics: {
-      // 按 id 直取某平台歌词
-      matchById: (platform: string, id: string) =>
-        ipcRenderer.invoke("lyrics:matchById", platform, id),
+      /**
+       * 按平台 ID 取歌词，仅转发实参以保留 Android JSON 桥后的预热默认值
+       * @param args - 平台、歌曲 ID 及可选的曲目信息和预热开关
+       * @returns 平台歌词匹配结果
+       */
+      matchById: (...args) => ipcRenderer.invoke("lyrics:matchById", ...args),
       // 按 Track 元数据在某平台模糊搜索歌词
       matchByQuery: (platform: string, track: unknown) =>
         ipcRenderer.invoke("lyrics:matchByQuery", platform, track),
+      /**
+       * 删除验证失败的匹配记录
+       * @param track - 当前歌曲
+       * @param platform - 匹配来源
+       */
+      forgetMatch: (track, platform) => ipcRenderer.invoke("lyrics:forgetMatch", track, platform),
+      /**
+       * 保存验证通过的替代候选
+       * @param track - 当前歌曲
+       * @param platform - 匹配来源
+       * @param id - 候选在来源平台的 ID
+       */
+      rememberMatch: (track, platform, id) =>
+        ipcRenderer.invoke("lyrics:rememberMatch", track, platform, id),
+      /**
+       * 搜索可供手动选择的歌词
+       * @param platform - 搜索来源
+       * @param keyword - 搜索关键词
+       * @param track - 用于比对候选的歌曲
+       * @returns 歌词候选列表及匹配信息
+       */
+      searchCandidates: (platform, keyword, track) =>
+        ipcRenderer.invoke("lyrics:searchCandidates", platform, keyword, track),
+      /**
+       * 读取指定 AMLL 条目的 TTML 歌词
+       * @param id - AMLL 条目 ID
+       * @returns TTML 查询结果
+       */
+      fetchTTMLById: (id) => ipcRenderer.invoke("lyrics:fetchTTMLById", id),
+      /**
+       * 读取歌曲的手动歌词选择
+       * @param track - 当前歌曲
+       * @returns 已选歌词，未选择时为 null
+       */
+      getManualMatch: (track) => ipcRenderer.invoke("lyrics:getManualMatch", track),
+      /**
+       * 保存歌曲的手动歌词选择
+       * @param track - 当前歌曲
+       * @param match - 用户选择的歌词
+       */
+      setManualMatch: (track, match) => ipcRenderer.invoke("lyrics:setManualMatch", track, match),
+      /**
+       * 清除手动选择以恢复自动匹配
+       * @param track - 当前歌曲
+       */
+      clearManualMatch: (track) => ipcRenderer.invoke("lyrics:clearManualMatch", track),
       // 获取 AMLL TTML DB 的 TTML
       fetchTTMLOverlay: (track: unknown, platform: string) =>
         ipcRenderer.invoke("lyrics:fetchTTMLOverlay", track, platform),
@@ -622,7 +672,7 @@ export const createAppApi = (
       matchLocalTTML: (track: unknown) => ipcRenderer.invoke("lyrics:matchLocalTTML", track),
       // 选择本地 TTML 歌词库目录
       pickLyricRepoDir: () => ipcRenderer.invoke("lyrics:pickLyricRepoDir"),
-    },
+    } satisfies LyricsApi,
     opencc: {
       // 转换单个文本
       convert: (text: string, config: CjkTransformMode): Promise<string> =>

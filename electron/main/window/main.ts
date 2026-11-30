@@ -75,7 +75,7 @@ export const createMainWindow = (): BrowserWindow => {
   mainWindow.on("close", (event) => {
     if (isAppQuitting()) return;
     event.preventDefault();
-    mainWindow?.hide();
+    hideMainWindow();
   });
   // 最大化
   mainWindow.on("maximize", () => {
@@ -204,9 +204,16 @@ export const toggleFullscreenMainWindow = (): void => {
 /** 查询是否全屏 */
 export const isMainWindowFullscreen = (): boolean => !!getMainWindow()?.isFullScreen();
 
-/** 隐藏主窗口 */
+/** 隐藏主窗口，macOS 全屏空间退出后再隐藏以避免残留黑屏 */
 export const hideMainWindow = (): void => {
-  getMainWindow()?.hide();
+  const win = getMainWindow();
+  if (!win) return;
+  if (process.platform === "darwin" && win.isFullScreen()) {
+    win.once("leave-full-screen", () => win.hide());
+    win.setFullScreen(false);
+    return;
+  }
+  win.hide();
 };
 
 /** 应用界面缩放：百分比 → setZoomFactor（clamp 0.5~2.0） */

@@ -520,6 +520,25 @@
       "title": "歌词偏移",
       "hint": "正值为歌词提前，单位毫秒"
     },
+    "lyricMatch": {
+      "title": "匹配歌词",
+      "searchPlaceholder": "输入歌名或歌手",
+      "search": "搜索",
+      "searchFailed": "搜索失败，请稍后重试",
+      "saveFailed": "保存失败，请稍后重试",
+      "noResults": "没有找到候选",
+      "noLyric": "这首歌没有可用歌词",
+      "previewHint": "点击左侧候选预览歌词",
+      "current": "当前",
+      "tagBest": "最佳匹配",
+      "tagName": "歌名一致",
+      "tagArtist": "歌手一致",
+      "tagDuration": "时长接近",
+      "currentPick": "已手动选择：{name}（{platform}）",
+      "restoreAuto": "恢复自动匹配",
+      "preferenceIgnored": "已手动选择歌词",
+      "apply": "使用此歌词"
+    },
     "lyricCredit": "歌词制作",
     "collapse": "收起播放器",
     "copyLyric": {
@@ -559,6 +578,7 @@
     "size": "大小",
     "duration": "时长",
     "noResults": "没有匹配的歌曲",
+    "explicitTagLabel": "Explicit 内容（脏标）",
     "sort": {
       "mode": "排列方式",
       "order": "排序方向",
@@ -893,6 +913,10 @@
       "label": "隐藏音质标签",
       "description": "歌曲列表中不显示音质标签"
     },
+    "hideExplicitTag": {
+      "label": "隐藏脏标",
+      "description": "不显示 Explicit 脏标"
+    },
     "showSubtitle": {
       "label": "显示副标题",
       "description": "歌曲列表中显示别名等副标题信息"
@@ -1067,7 +1091,7 @@
     "lyricSourceOrder": {
       "label": "音源排序",
       "description": "自定义音源优先级",
-      "hint": "「智能选择」时按此顺序依次尝试匹配，未命中则跳到下一个"
+      "hint": "歌曲自身平台优先，其余平台在「智能选择」且关闭自动升级时按此顺序依次尝试；开启自动升级后同时请求，按歌词格式优先级择优"
     },
     "lyricFormatOrder": {
       "label": "歌词格式优先级",
@@ -1076,7 +1100,7 @@
     },
     "smartPreferOnline": {
       "label": "自动升级歌词格式",
-      "description": "当前歌词格式较低时，从其他平台获取更高级的格式覆盖"
+      "description": "从其他平台获取更高级的格式，内容与当前歌词一致才会替换"
     },
     "preferPluginLyric": {
       "label": "优先使用插件歌词",
