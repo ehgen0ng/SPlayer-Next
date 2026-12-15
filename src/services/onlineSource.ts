@@ -38,6 +38,7 @@ export type OnlineResolveResult =
       ok: true;
       url: string;
       isTrial: boolean;
+      refreshAt?: number;
       provider: "official" | "plugin" | "trial";
       pluginId?: string;
       verifiedQuality?: AudioQuality;
@@ -224,7 +225,7 @@ export const resolveOnlineUrl = async (
     );
     if (pluginResolved.ok) return pluginResolved;
   }
-  let trialUrl: string | null = null;
+  let trial: { url: string; refreshAt?: number } | null = null;
   let officialErrorCode: ErrorCode | null = null;
   if (track.source === "netease" && !options.skipOfficialOnline) {
     try {
@@ -232,9 +233,15 @@ export const resolveOnlineUrl = async (
       if (!resolved.available) {
         officialErrorCode = resolved.errorCode;
       } else if (!resolved.isTrial) {
-        return { ok: true, url: resolved.url, isTrial: false, provider: "official" };
+        return {
+          ok: true,
+          url: resolved.url,
+          refreshAt: resolved.refreshAt,
+          isTrial: false,
+          provider: "official",
+        };
       } else {
-        trialUrl = resolved.url;
+        trial = resolved;
       }
     } catch (err) {
       console.warn("[audio-source] official URL resolve failed:", err);
@@ -249,7 +256,7 @@ export const resolveOnlineUrl = async (
       } else if (!resolved.isTrial) {
         return { ok: true, url: resolved.url, isTrial: false, provider: "official" };
       } else {
-        trialUrl = resolved.url;
+        trial = resolved;
       }
     } catch (err) {
       console.warn("[audio-source] official QQMusic URL resolve failed:", err);
@@ -276,10 +283,16 @@ export const resolveOnlineUrl = async (
     options.signal,
   );
   if (pluginResolved.ok) return pluginResolved;
-  if (trialUrl && settings.allowTrialPlay) {
-    return { ok: true, url: trialUrl, isTrial: true, provider: "trial" };
+  if (trial && settings.allowTrialPlay) {
+    return {
+      ok: true,
+      url: trial.url,
+      refreshAt: trial.refreshAt,
+      isTrial: true,
+      provider: "trial",
+    };
   }
-  if (trialUrl) return { ok: false, errorCode: ErrorCode.NETEASE_TRIAL_DISABLED };
+  if (trial) return { ok: false, errorCode: ErrorCode.NETEASE_TRIAL_DISABLED };
   if (officialErrorCode) return { ok: false, errorCode: officialErrorCode };
   return pluginResolved;
 };

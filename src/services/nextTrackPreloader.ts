@@ -185,7 +185,8 @@ export const consumePreloadedTrack = (track: Track): NextTrackPreloadResult | nu
     invalidateNextTrackPreload();
     return null;
   }
-  if (cachedResult.contextKey !== currentKey) {
+  const refreshAt = cachedResult.source?.refreshAt;
+  if (cachedResult.contextKey !== currentKey || (refreshAt != null && refreshAt <= Date.now())) {
     // 上下文已改变（如切换了音质），当前缓存作废
     invalidateNextTrackPreload();
     return null;
@@ -386,6 +387,7 @@ export const scheduleNextTrackPreload = (): void => {
             source = {
               ...source,
               source: cachedPath,
+              refreshAt: cachedPath.startsWith("cache-stream://") ? source.refreshAt : undefined,
               fromCache: true,
               provider: "cache",
               cacheRequest: undefined,
@@ -486,8 +488,8 @@ export const installNextTrackPreloadWatchers = (): void => {
       settings.lyric.smartPreferOnline,
       settings.lyric.preferPluginLyric,
       settings.system.lyric.enableOnlineTTMLLyric,
-      settings.system.localLyric.enableLocalTTMLOverride,
-      settings.system.localLyric.repoDir,
+      settings.system.localLyric.enableLocalLyricOverride,
+      settings.system.localLyric.repoDirs.join(","),
       plugins.orderedList
         .map((plugin) =>
           JSON.stringify([

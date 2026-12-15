@@ -63,7 +63,7 @@ const androidSections: Record<string, readonly string[]> = {
 };
 const desktopItems = new Set([
   "cjkTransform",
-  "enableLocalTTMLOverride",
+  "enableLocalLyricOverride",
   "skipKeywordsSongs",
   "keepScreenAwake",
   "motionCover",

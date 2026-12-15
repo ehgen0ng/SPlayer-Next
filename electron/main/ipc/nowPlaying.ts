@@ -42,4 +42,7 @@ export const registerNowPlayingIpc = (
     broadcast("nowPlaying:lyric-offset-change", data);
     publishExternal?.({ type: "lyricOffset", data });
   });
+  nowPlaying.onLikeStateChangeEvent((data) => {
+    publishExternal?.({ type: "likeStateChanged", data });
+  });
 };

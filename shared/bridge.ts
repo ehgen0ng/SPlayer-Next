@@ -296,6 +296,13 @@ export const createAppApi = (
        */
       respondQueue: (requestId: string, snapshot: PlaybackQueueSnapshot) =>
         ipcRenderer.send(`player:queue-response:${requestId}`, snapshot),
+      /**
+       * 回传外部定位请求的结果
+       * @param requestId - 定位请求标识
+       * @param success - 是否已定位到目标位置
+       */
+      respondSeek: (requestId: string, success: boolean) =>
+        ipcRenderer.send(`player:seek-response:${requestId}`, success),
       // 订阅主进程推送的播放事件
       onEvent: (callback: (event: unknown) => void) => subscribe("player:event", callback),
     },
@@ -476,6 +483,14 @@ export const createAppApi = (
         subscribe("desktopLyric:configChange", callback),
       // 将窗口高度锁定到指定像素
       setHeight: (height: number) => ipcRenderer.invoke("desktopLyric:setHeight", height),
+      /**
+       * 根据排列方向更新桌面歌词窗口的固定尺寸
+       * @param orientation - 歌词排列方向
+       * @param fixedSize - 锁定边的像素数
+       * @returns 布局更新结果
+       */
+      setLayout: (orientation: "horizontal" | "vertical", fixedSize: number) =>
+        ipcRenderer.invoke("desktopLyric:setLayout", orientation, fixedSize),
       // 上报解锁按钮在窗口内容区内的命中区域
       setUnlockButtonBounds: (bounds: DesktopLyricUnlockButtonBounds) =>
         ipcRenderer.send("desktopLyric:setUnlockButtonBounds", bounds),
@@ -668,9 +683,14 @@ export const createAppApi = (
        * @returns TTML 查询结果
        */
       searchTTML: (track: unknown) => ipcRenderer.invoke("lyrics:searchTTML", track),
-      // 在本地 TTML 歌词库目录中按元信息匹配
-      matchLocalTTML: (track: unknown) => ipcRenderer.invoke("lyrics:matchLocalTTML", track),
-      // 选择本地 TTML 歌词库目录
+      /**
+       * 按格式优先级匹配本地歌词
+       * @param track - 当前歌曲
+       * @param order - 格式优先级
+       * @returns 歌词原文查询结果
+       */
+      matchLocalLyric: (track, order) => ipcRenderer.invoke("lyrics:matchLocalLyric", track, order),
+      // 选择本地歌词库目录
       pickLyricRepoDir: () => ipcRenderer.invoke("lyrics:pickLyricRepoDir"),
     } satisfies LyricsApi,
     opencc: {

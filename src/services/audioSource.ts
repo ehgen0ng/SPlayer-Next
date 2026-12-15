@@ -94,6 +94,8 @@ export const resolveByPlugin = (
  */
 export interface ResolvedTrackSource {
   source: string;
+  /** 再次打开音源前应刷新地址的时间戳，单位为毫秒 */
+  refreshAt?: number;
   fromCache: boolean;
   provider: "local" | "download" | "cache" | "streaming" | "official" | "plugin" | "trial";
   pluginId?: string;
@@ -224,6 +226,7 @@ export const resolveTrackSource = async (
       const url = resolved.url;
       const result: ResolvedTrackSource = {
         source: url,
+        refreshAt: resolved.refreshAt,
         fromCache: false,
         provider: resolved.provider,
         pluginId: resolved.pluginId,
@@ -232,6 +235,7 @@ export const resolveTrackSource = async (
       if (cacheEnabled && !resolved.isTrial) {
         result.cacheRequest = async (preloadId, signal, quality, progressive) => {
           if (signal?.aborted) return null;
+          if (resolved.refreshAt != null && resolved.refreshAt <= Date.now()) return null;
           return window.api.cache.song.fetch(
             cacheKeyForTrack(
               track,

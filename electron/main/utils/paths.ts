@@ -11,6 +11,9 @@ import type { AutoMixComponentId } from "@shared/types/automix";
  */
 export const dataRoot = path.join(getUserDataPath(), "app-data");
 
+/** 桌面运行时初始化数据目录时写入便携标记 */
+export const isPortableMode = process.env.SPLAYER_PORTABLE === "1";
+
 /** 配置目录：settings.json / streaming.json / lastfm.json */
 export const configDir = path.join(dataRoot, "config");
 

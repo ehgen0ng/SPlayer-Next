@@ -16,7 +16,7 @@ const mocks = vi.hoisted(() => ({
     system: {
       cache: { songCache: { enabled: true, cacheStreaming: true } },
       lyric: { enableOnlineTTMLLyric: false },
-      localLyric: { enableLocalTTMLOverride: false, repoDir: "" },
+      localLyric: { enableLocalLyricOverride: false, repoDirs: [] },
     },
     lyric: {
       lyricSourcePreference: "auto",
@@ -640,6 +640,7 @@ describe("下一曲真实预载", () => {
     );
     mocks.resolve.mockResolvedValue({
       source: "https://music/next",
+      refreshAt: Date.now() + 60_000,
       provider: "official",
       fromCache: false,
       cacheRequest,
@@ -661,6 +662,7 @@ describe("下一曲真实预载", () => {
     const result = preloader.consumePreloadedTrack(mocks.candidate.track as Track);
     expect(result?.preparedId).toBe(id);
     expect(result?.source?.source).toBe("C:/cache/next.bin");
+    expect(result?.source?.refreshAt).toBeUndefined();
     expect(preloader.consumePreloadedTrack(mocks.candidate.track as Track)).toBeNull();
   });
 

@@ -41,8 +41,9 @@ import type {
   LyricMatchResponse,
   LyricMatchSource,
   LyricSearchResponse,
-  LyricTTMLResponse,
+  LyricTextResponse,
 } from "@shared/types/lyrics";
+import type { LyricFormat } from "lyric-kit";
 import type { Platform } from "@shared/types/platform";
 import type { Track } from "@shared/types/player";
 
@@ -198,7 +199,7 @@ const resolveCandidates = async (
 const resolveTTMLOverlay = async (
   track: Track,
   platform: "netease" | "qqmusic",
-): Promise<LyricTTMLResponse> => {
+): Promise<LyricTextResponse> => {
   try {
     const ids: string[] = [];
     const push = (v?: string) => {
@@ -225,7 +226,7 @@ const resolveTTMLOverlay = async (
  * @param local - 桌面本地歌词查询与目录选择
  */
 export const registerLyricsIpc = (local?: {
-  match: (track: Track) => Promise<string | null>;
+  match: (track: Track, order: readonly LyricFormat[]) => Promise<string | null>;
   pick: () => Promise<string | null>;
 }): void => {
   ipcMain.handle(
@@ -249,7 +250,7 @@ export const registerLyricsIpc = (local?: {
         resolveCandidates(platform, keyword, track),
       ),
   );
-  ipcMain.handle("lyrics:fetchTTMLById", async (_evt, id: string): Promise<LyricTTMLResponse> => ({
+  ipcMain.handle("lyrics:fetchTTMLById", async (_evt, id: string): Promise<LyricTextResponse> => ({
     ok: true,
     data: await fetchTTMLById(id),
   }));
@@ -262,7 +263,7 @@ export const registerLyricsIpc = (local?: {
     dedup(`ttml:${platform}:${track.id}`, () => resolveTTMLOverlay(track, platform)),
   );
   ipcMain.handle("lyrics:searchTTML", (_evt, track: Track) =>
-    dedup(`ttmlSearch:${track.id}`, async (): Promise<LyricTTMLResponse> => {
+    dedup(`ttmlSearch:${track.id}`, async (): Promise<LyricTextResponse> => {
       try {
         return { ok: true, data: await searchTTML(track) };
       } catch (err) {
@@ -273,12 +274,12 @@ export const registerLyricsIpc = (local?: {
   );
   if (!local) return;
   ipcMain.handle(
-    "lyrics:matchLocalTTML",
-    async (_evt, track: Track): Promise<LyricTTMLResponse> => {
+    "lyrics:matchLocalLyric",
+    async (_evt, track: Track, order: LyricFormat[]): Promise<LyricTextResponse> => {
       try {
-        return { ok: true, data: await local.match(track) };
+        return { ok: true, data: await local.match(track, order) };
       } catch (err) {
-        coreLog.warn(`[lyrics] matchLocalTTML(${track.title}) failed:`, err);
+        coreLog.warn(`[lyrics] matchLocalLyric(${track.title}) failed:`, err);
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
     },

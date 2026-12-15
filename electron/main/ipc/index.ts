@@ -4,7 +4,7 @@ import { registerConfigIpc } from "./config";
 import { registerLibraryIpc } from "./library";
 import { registerNowPlayingIpc } from "./nowPlaying";
 import { wsBroadcast } from "@main/server/broadcast";
-import { matchLocalTTML } from "@main/services/localLyricRepo";
+import { matchLocalLyric } from "@main/services/localLyricRepo";
 import { pickLyricRepoDir } from "@main/runtime/files";
 import { registerWindowIpc } from "./window";
 import { registerPluginIpc } from "./plugin";
@@ -45,7 +45,7 @@ export const registerIpcHandlers = (onStartupComplete: () => void): void => {
   registerApisIpc();
   registerCloudIpc();
   registerCommentsIpc();
-  registerLyricsIpc({ match: matchLocalTTML, pick: pickLyricRepoDir });
+  registerLyricsIpc({ match: matchLocalLyric, pick: pickLyricRepoDir });
   registerOpenccIpc();
   registerMotionCoverIpc();
   registerHotkeyIpc();

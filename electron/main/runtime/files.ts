@@ -22,7 +22,7 @@ export const pickPluginSource = async (): Promise<string | null> => {
  */
 export const pickLyricRepoDir = async (): Promise<string | null> => {
   const result = await dialog.showOpenDialog({
-    title: "选择本地 TTML 歌词库目录",
+    title: "选择本地歌词库目录",
     properties: ["openDirectory"],
   });
   return result.canceled ? null : (result.filePaths[0] ?? null);

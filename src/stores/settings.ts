@@ -142,6 +142,13 @@ export const useSettingsStore = defineStore(
       playerBgRenderScale: 0.5,
       playerBgFreezeOnPause: false,
       playerBgBeat: false,
+      playerBgTitaniumPaletteAlgorithm: "auto",
+      playerBgTitaniumGrain: 0.7,
+      playerBgTitaniumSparkle: 0.75,
+      playerBgTitaniumSheen: 0.5,
+      playerBgTitaniumMetalness: 0.35,
+      playerBgTitaniumCrestShiftMs: 2000,
+      playerBgTitaniumDithering: true,
       layout: "classic",
       coverLyricRatio: 0.45,
       autoCenterCover: true,
@@ -393,9 +400,9 @@ export const useSettingsStore = defineStore(
       omit: ["system"],
       afterHydrate: ({ store }) => {
         const { lyric, appearance, player } = store as unknown as {
-          player: PlayerSettings;
           lyric: LyricSettings;
           appearance: AppearanceSettings;
+          player: PlayerSettings;
         };
         if (typeof player.verifySourceArtist !== "boolean") player.verifySourceArtist = false;
         if (typeof player.verifySourceDuration !== "boolean") player.verifySourceDuration = true;
@@ -404,6 +411,9 @@ export const useSettingsStore = defineStore(
         appearance.sidebarNavGroups = reconcileNavGroups(appearance.sidebarNavGroups ?? []);
         appearance.sidebarHiddenKeys = reconcileHiddenKeys(appearance.sidebarHiddenKeys ?? []);
         appearance.sidebarPlaylistOrder = reconcilePlaylistOrder(appearance.sidebarPlaylistOrder);
+        if (!["mesh", "isolation", "titanium"].includes(player.playerBgRenderer)) {
+          player.playerBgRenderer = "mesh";
+        }
       },
     },
   },

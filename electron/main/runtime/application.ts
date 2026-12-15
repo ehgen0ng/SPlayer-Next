@@ -1,5 +1,5 @@
 import { app } from "electron";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 
 /**
@@ -7,10 +7,14 @@ import path from "node:path";
  * @returns 平台提供的用户数据根目录
  */
 export const getUserDataPath = (): string => {
-  if (process.env.PORTABLE_EXECUTABLE_DIR) {
-    const directory = path.join(process.env.PORTABLE_EXECUTABLE_DIR, "UserData");
-    mkdirSync(directory, { recursive: true });
-    app.setPath("userData", directory);
+  if (app.isPackaged && process.platform === "win32") {
+    const exeDir = path.dirname(app.getPath("exe"));
+    const directory = path.join(exeDir, "UserData");
+    if (existsSync(path.join(exeDir, ".portable")) || existsSync(directory)) {
+      mkdirSync(directory, { recursive: true });
+      app.setPath("userData", directory);
+      process.env.SPLAYER_PORTABLE = "1";
+    }
   }
   return app.getPath("userData");
 };
