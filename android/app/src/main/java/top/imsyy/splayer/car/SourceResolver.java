@@ -7,6 +7,7 @@ import androidx.media3.datasource.ResolvingDataSource;
 import androidx.media3.datasource.cache.Cache;
 import androidx.media3.datasource.cache.ContentMetadata;
 import com.getcapacitor.JSObject;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -38,12 +39,14 @@ final class SourceResolver implements ResolvingDataSource.Resolver {
          * @param value - 当前音源
          * @param plugin - 实际提供音源的插件标识
          * @param key - 按已验证音质生成的实际缓存键
+         * @param refreshAt - 平台返回的地址刷新时间戳，未提供时为零
          */
-        Resolved(String value, String plugin, String key) {
+        Resolved(String value, String plugin, String key, long refreshAt) {
             uri = Uri.parse(value);
             pluginId = plugin;
             cacheKey = key;
-            expires = android.os.SystemClock.elapsedRealtime() + 5 * 60_000;
+            expires = android.os.SystemClock.elapsedRealtime()
+                + reuseDurationMs(refreshAt, System.currentTimeMillis());
         }
     }
 
@@ -52,6 +55,17 @@ final class SourceResolver implements ResolvingDataSource.Resolver {
      * @param cache - Media3 持有的有界缓存
      */
     SourceResolver(Cache cache) { this.cache = cache; }
+
+    /**
+     * 预载地址的复用时长不能超过平台有效期，等待选源耗费的时间也要扣除
+     * @param refreshAt - 地址刷新时间戳，未提供时为零
+     * @param now - 当前系统时间戳
+     * @return 从当前时刻起可复用的毫秒数
+     */
+    static long reuseDurationMs(long refreshAt, long now) {
+        long limit = 5 * 60_000L;
+        return refreshAt > 0 ? Math.min(limit, Math.max(0L, refreshAt - now)) : limit;
+    }
 
     /**
      * 更新选源偏好并作废旧地址，预载开关变化不影响正在播放的歌曲
@@ -123,11 +137,12 @@ final class SourceResolver implements ResolvingDataSource.Resolver {
                 new JSONArray().put(track).put(quality).put(preferences).put(requestId)
                     .put(Boolean.TRUE.equals(spec.customData))).get(60, TimeUnit.SECONDS);
             JSONObject result = (JSONObject) response;
+            if (!result.getBoolean("ok")) throw new FileNotFoundException(result.getString("errorCode"));
             // 试听使用独立缓存身份，每次播放仍先经过选源与试听权限检查
             String actualKey = cacheKey(track, result.getString("cacheQuality"))
                 + (result.optBoolean("isTrial") ? ":trial" : "");
             value = new Resolved(result.getString("url"), result.optString("pluginId", null),
-                actualKey);
+                actualKey, result.optLong("refreshAt"));
             String scheme = value.uri.getScheme();
             if (!"https".equals(scheme) && !"http".equals(scheme)) throw new IOException("音源不是 HTTP 地址");
             synchronized (resolved) {
@@ -140,6 +155,8 @@ final class SourceResolver implements ResolvingDataSource.Resolver {
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
             throw new IOException("音源解析已取消", error);
+        } catch (IOException error) {
+            throw error;
         } catch (Exception error) {
             throw new IOException("音源解析失败", error);
         } finally {

@@ -7,7 +7,7 @@ import type { ResolvedTrackSource } from "@/services/audioSource";
 import { resolveTrackSource } from "@/services/audioSource";
 import { getQualityLevel } from "@/utils/quality";
 import { isPlatform } from "@shared/types/platform";
-import { preloadQueue } from "@shared/utils/playbackQueue";
+import { isPreloadUnavailable, preloadQueue } from "@shared/utils/playbackQueue";
 import { getNextTrackCandidate } from "@/core/player/candidate";
 import { invalidatePreloadedLyric, preloadLyricForTrack } from "@/services/lyric/preload";
 import { useStatusStore } from "@/stores/status";
@@ -353,26 +353,28 @@ export const scheduleNextTrackPreload = (): void => {
       const abort = new AbortController();
       preloadAbort = abort;
       nativePreloadId = id;
-      /** 只把本轮已确认的失败交给共享遍历，迟到结果按取消处理 */
-      const onUnavailable = (): number | null => {
-        if (round !== active || token !== currentToken) return null;
-        clearPreloadAttempt();
-        active.failed = true;
-        active.index = fallback;
-        return fallback < 0 ? -1 : (getNextTrackCandidate(context, fallback)?.index ?? -1);
-      };
       try {
         if (candidateTrack.cover) {
           void preloadCover(candidateTrack.cover);
         }
         // 音源预拉取
+        let unavailable = false;
         let source = await resolveTrackSource(candidateTrack, {
           waitForAll: true,
           silent: true,
           signal: abort.signal,
+          onError: (error) => {
+            unavailable = isPreloadUnavailable(error);
+          },
         });
         if (token !== currentToken) return null;
-        if (!source) return onUnavailable();
+        if (!source) {
+          clearPreloadAttempt();
+          if (!unavailable) return null;
+          active.failed = true;
+          active.index = fallback;
+          return fallback < 0 ? -1 : (getNextTrackCandidate(context, fallback)?.index ?? -1);
+        }
 
         cachedResult = { trackId: candidateTrack.id, source, contextKey };
         if (source.cacheRequest) {
@@ -418,7 +420,8 @@ export const scheduleNextTrackPreload = (): void => {
           autoMixStartMs = result.autoMixStartMs;
         }
         if (!preparedId && source.source.startsWith("cache-stream://")) {
-          return onUnavailable();
+          clearPreloadAttempt();
+          return null;
         }
         if (!preparedId) {
           await window.api.player.cancelPrepared(id);
@@ -441,7 +444,8 @@ export const scheduleNextTrackPreload = (): void => {
           title: candidateTrack.title,
           error: err,
         });
-        return onUnavailable();
+        clearPreloadAttempt();
+        return null;
       }
     },
   ).finally(() => {

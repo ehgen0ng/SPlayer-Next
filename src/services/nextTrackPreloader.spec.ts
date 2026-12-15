@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushPromises } from "@vue/test-utils";
 import { reactive } from "vue";
 import type { Track } from "@shared/types/player";
+import type { ResolveTrackSourceOptions } from "./audioSource";
 
 const mocks = vi.hoisted(() => ({
   settings: {
@@ -63,6 +64,17 @@ vi.mock("@/services/lyric/preload", () => ({
   preloadLyricForTrack: mocks.lyric,
   invalidatePreloadedLyric: vi.fn(),
 }));
+
+/**
+ * 模拟官方明确返回歌曲不可用
+ * @param _track - 预载候选
+ * @param options - 预载方接收错误码的选项
+ * @returns 无可用音源
+ */
+const unavailableTrack = async (_track: Track, options: ResolveTrackSourceOptions) => {
+  options.onError?.("NETEASE_UNAVAILABLE");
+  return null;
+};
 
 describe("下一曲真实预载", () => {
   beforeEach(() => {
@@ -398,8 +410,45 @@ describe("下一曲真实预载", () => {
     expect(mocks.cancel).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    "NETWORK_ERROR",
+    "NETWORK_TIMEOUT",
+    "URL_RESOLVE_FAILED",
+    "MEDIA_URL_EXPIRED",
+    undefined,
+  ])("两首歌的队列预载遇到 %s，曲尾仍按原顺序尝试下一首", async (error) => {
+    mocks.resolve.mockImplementationOnce(async (_, options) => {
+      if (error) options.onError?.(error);
+      return null;
+    });
+    const preloader = await import("./nextTrackPreloader");
+    preloader.scheduleNextTrackPreload();
+    await flushPromises();
+    expect(preloader.getPreloadPlaybackIndex()).toBeUndefined();
+    expect(preloader.consumePreloadedTrack(mocks.candidate.track as Track)).toBeNull();
+    expect(mocks.resolve).toHaveBeenCalledOnce();
+  });
+
+  it("下一首已确认不可用，再下一首缓存中断时仍可正式加载再下一首", async () => {
+    const third = { id: "third", source: "netease" } as Track;
+    mocks.queue.push(third);
+    mocks.resolve.mockImplementationOnce(unavailableTrack).mockResolvedValueOnce({
+      source: "https://music/third",
+      provider: "official",
+      fromCache: false,
+      cacheRequest: async () => "cache-stream://third",
+    });
+    mocks.prepare.mockResolvedValueOnce({ ready: false });
+    const preloader = await import("./nextTrackPreloader");
+    preloader.scheduleNextTrackPreload();
+    await flushPromises();
+    expect(preloader.getPreloadPlaybackIndex()).toBe(2);
+    expect(preloader.consumePreloadedTrack(third)).toBeNull();
+    expect(mocks.cancel).toHaveBeenCalledTimes(2);
+  });
+
   it("本轮全部失败后停止，显式作废后允许重新尝试", async () => {
-    mocks.resolve.mockResolvedValueOnce(null).mockResolvedValueOnce({
+    mocks.resolve.mockImplementationOnce(unavailableTrack).mockResolvedValueOnce({
       source: "C:/cache/next.bin",
       provider: "cache",
       fromCache: true,
@@ -423,7 +472,7 @@ describe("下一曲真实预载", () => {
   it("B 找不到音源时立即预载 C，下一首接管 C，旧队列失效后不沿用跳曲位置", async () => {
     const third = { id: "third", source: "local" } as Track;
     mocks.queue.push(third);
-    mocks.resolve.mockResolvedValueOnce(null).mockResolvedValueOnce({
+    mocks.resolve.mockImplementationOnce(unavailableTrack).mockResolvedValueOnce({
       source: "/music/third.flac",
       provider: "local",
       fromCache: false,

@@ -89,6 +89,35 @@ beforeEach(() => {
 });
 
 describe("车机选源 IPC 入口", () => {
+  it("仅在后台预载时将明确不可播放的曲目交给原生队列顺延", async () => {
+    const unavailable = { ok: false, errorCode: "NETEASE_UNAVAILABLE" };
+    mocks.resolve.mockResolvedValue(unavailable);
+    await expect(
+      dispatch("android:resolve", [track, "hq", preferences, "preload", true]),
+    ).resolves.toEqual(unavailable);
+    await expect(
+      dispatch("android:resolve", [track, "hq", preferences, "foreground"]),
+    ).rejects.toThrow("NETEASE_UNAVAILABLE");
+  });
+
+  it.each(["NETWORK_TIMEOUT", "URL_RESOLVE_FAILED", "MEDIA_URL_EXPIRED"])(
+    "预载时的 %s 不能把下一首标为不可播放",
+    async (errorCode) => {
+      mocks.resolve.mockResolvedValue({ ok: false, errorCode });
+      await expect(
+        dispatch("android:resolve", [track, "hq", preferences, "preload", true]),
+      ).rejects.toThrow(errorCode);
+    },
+  );
+
+  it("安卓预载保留在线地址的刷新时间", async () => {
+    const refreshAt = Date.now() + 30_000;
+    mocks.resolve.mockResolvedValue({ ...resolved, refreshAt });
+    await expect(
+      dispatch("android:resolve", [track, "hq", preferences, "preload", true]),
+    ).resolves.toMatchObject({ refreshAt });
+  });
+
   it("旧偏好在入口补齐默认值", async () => {
     mocks.resolve.mockResolvedValue(resolved);
     await dispatch("android:resolve", [track, "hq", preferences, "default"]);

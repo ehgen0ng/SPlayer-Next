@@ -17,6 +17,7 @@ import androidx.media3.exoplayer.source.preload.DefaultPreloadManager;
 import androidx.media3.exoplayer.source.preload.PreloadException;
 import androidx.media3.exoplayer.source.preload.PreloadManagerListener;
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy;
+import java.io.FileNotFoundException;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -61,7 +62,7 @@ final class NextTrackPreloader implements Player.Listener, PreloadManagerListene
         DefaultMediaSourceFactory sources = new DefaultMediaSourceFactory(backgroundData)
             .setLoadErrorHandlingPolicy(new DefaultLoadErrorHandlingPolicy() {
                 /**
-                 * 共享选源已尝试插件与音质降级，预载失败后直接换候选
+                 * 后台不重复请求，交给预载回调判断顺延或保留正式取址机会
                  * @param error - 本次加载失败信息
                  * @return 不在同一候选上继续重试
                  */
@@ -203,7 +204,7 @@ final class NextTrackPreloader implements Player.Listener, PreloadManagerListene
     }
 
     /**
-     * 预载失败只推进后台候选，不打断当前播放，也不删除队列曲目
+     * 仅明确不可用时顺延，网络或缓存中断时保留正式切歌的取址机会
      * @param error - 失败曲目及原因
      */
     @Override public void onError(PreloadException error) {
@@ -211,12 +212,21 @@ final class NextTrackPreloader implements Player.Listener, PreloadManagerListene
         handler.post(() -> {
             if (released || !generation.equals(version) || pending == null || target == null
                 || !target.mediaId.equals(error.mediaItem.mediaId)) return;
-            unavailable.add(target.mediaId);
-            resolver.markPreloadFailure(target.localConfiguration.customCacheKey);
+            String key = target.localConfiguration.customCacheKey;
             manager.reset();
+            Throwable cause = error.getCause();
+            if (cause instanceof FileNotFoundException) {
+                unavailable.add(target.mediaId);
+                resolver.markPreloadFailure(key);
+                playableIndex = fallbackIndex;
+                pending.complete(following(fallbackIndex));
+            } else {
+                resolver.invalidate(key);
+                android.util.Log.w("SPlayer", "预载中断，切歌时重新取址，队列位置=" + playableIndex
+                    + "，原因=" + (cause == null ? error : cause).getClass().getSimpleName());
+                pending.complete(JSONObject.NULL);
+            }
             target = null;
-            playableIndex = fallbackIndex;
-            pending.complete(following(fallbackIndex));
             pending = null;
         });
     }
