@@ -160,6 +160,7 @@ describe("前台 Hi-Res 无损兜底", () => {
       {
         pluginIds: ["a", "b"],
         waitForAll: true,
+        foregroundSignal: new AbortController().signal,
         probe: async (url) => ({ success: true, data: url === "hires" ? hires : lossless }),
       },
     ).then((result) => {
@@ -190,6 +191,113 @@ describe("前台 Hi-Res 无损兜底", () => {
     expect(await selection).toBeNull();
     expect(vi.getTimerCount()).toBe(0);
     await vi.advanceTimersByTimeAsync(5000);
+    expect(probe).toHaveBeenCalledOnce();
+  });
+});
+
+describe("预载切入前台", () => {
+  it("立即使用已校验候选中码率最高的 Hi-Res，迟到的地址不再探测", async () => {
+    const foreground = new AbortController();
+    const slow = Promise.withResolvers<{ url: string }>();
+    const resolve = vi.fn(async ({ candidateId }: SourceSelectionAttempt) =>
+      candidateId === "slow" ? slow.promise : { url: candidateId! },
+    );
+    const probe = vi.fn(async (url: string) => ({
+      success: true,
+      data: { ...hires, bitRate: url === "best" ? 3200000 : 1500000 },
+    }));
+    const selection = selectAudioSource("hi-res", resolve, {
+      pluginIds: ["first", "best", "slow"],
+      probe,
+      waitForAll: true,
+      foregroundSignal: foreground.signal,
+    });
+    await flushPromises();
+    foreground.abort();
+    expect((await selection)?.source.url).toBe("best");
+    slow.resolve({ url: "late" });
+    await flushPromises();
+    expect(resolve).toHaveBeenCalledTimes(3);
+    expect(probe).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([2000, 4000])("已预载 %i 毫秒时沿用本轮的三秒无损等待", async (elapsed) => {
+    vi.useFakeTimers();
+    const foreground = new AbortController();
+    const slow = Promise.withResolvers<{ url: string }>();
+    const resolve = vi.fn(async ({ candidateId }: SourceSelectionAttempt) =>
+      candidateId === "slow" ? slow.promise : { url: "lossless" },
+    );
+    const settled = vi.fn();
+    const selection = selectAudioSource("hi-res", resolve, {
+      pluginIds: ["fast", "slow"],
+      probe: async () => ({ success: true, data: lossless }),
+      waitForAll: true,
+      foregroundSignal: foreground.signal,
+    }).then(settled);
+    await vi.advanceTimersByTimeAsync(elapsed);
+    expect(settled).not.toHaveBeenCalled();
+    foreground.abort();
+    if (elapsed < 3000) {
+      await vi.advanceTimersByTimeAsync(3000 - elapsed - 1);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    await selection;
+    expect(settled).toHaveBeenCalledWith({ source: { url: "lossless" }, quality: lossless });
+    expect(resolve).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+    slow.resolve({ url: "late" });
+  });
+
+  it("只有低音质时接管后继续找无损，不重复请求已返回或在途的 Hi-Res", async () => {
+    vi.useFakeTimers();
+    const foreground = new AbortController();
+    const slow = Promise.withResolvers<{ url: string }>();
+    const resolve = vi.fn(async ({ candidateId, quality }: SourceSelectionAttempt) =>
+      candidateId === "slow" ? slow.promise : { url: quality },
+    );
+    const selection = selectAudioSource("hi-res", resolve, {
+      pluginIds: ["fast", "slow"],
+      probe: async (url) => ({
+        success: true,
+        data: url === "lossless" ? lossless : { ...lossless, codec: "mp3", bitRate: 128000 },
+      }),
+      waitForAll: true,
+      foregroundSignal: foreground.signal,
+    });
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(resolve).toHaveBeenCalledTimes(2);
+    foreground.abort();
+    expect((await selection)?.quality).toEqual(lossless);
+    expect(resolve).toHaveBeenCalledTimes(3);
+    expect(resolve).toHaveBeenLastCalledWith(
+      expect.objectContaining({ candidateId: "fast", quality: "lossless" }),
+    );
+    slow.resolve({ url: "late" });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([false, true])("复用仍在探测的候选，接管后取消播放为 %s", async (cancel) => {
+    const foreground = new AbortController();
+    const abort = new AbortController();
+    const pending = Promise.withResolvers<{ success: boolean; data: AudioQuality }>();
+    const resolve = vi.fn(async () => ({ url: "pending" }));
+    const probe = vi.fn(() => pending.promise);
+    const selection = selectAudioSource("hq", resolve, {
+      pluginIds: ["a"],
+      probe,
+      waitForAll: true,
+      foregroundSignal: foreground.signal,
+      signal: abort.signal,
+    });
+    await flushPromises();
+    foreground.abort();
+    await flushPromises();
+    if (cancel) abort.abort();
+    pending.resolve({ success: true, data: hires });
+    expect(await selection).toEqual(cancel ? null : { source: { url: "pending" }, quality: hires });
+    expect(resolve).toHaveBeenCalledOnce();
     expect(probe).toHaveBeenCalledOnce();
   });
 });
@@ -301,25 +409,26 @@ describe("公共并发选源", () => {
     expect(resolve).toHaveBeenCalledTimes(5);
   });
 
-  it("前台只启动两个候选，达标后不等慢源也不再启动排队来源", async () => {
-    const pluginIds = ["slow", "fast", "queued"];
-    let finishSlow!: (value: { pluginId: string; url: string }) => void;
-    const resolve = vi.fn(async (attempt: SourceSelectionAttempt) => {
-      const id = pluginIds.find((id) => !attempt.skipPluginIds.includes(id))!;
-      if (id === "slow")
-        return new Promise<{ pluginId: string; url: string }>((done) => {
-          finishSlow = done;
-        });
-      return { pluginId: id, url: id };
-    });
-    const probe = vi.fn(async () => ({ success: true, data: hires }));
-    const result = await selectAudioSource("hi-res", resolve, { pluginIds, probe });
-    expect(result?.source.pluginId).toBe("fast");
-    expect(resolve).toHaveBeenCalledTimes(2);
-    finishSlow({ pluginId: "slow", url: "late" });
-    await Promise.resolve();
-    expect(probe).toHaveBeenCalledExactlyOnceWith("fast");
-  });
+  it.each(["lossless", "hi-res"] as const)(
+    "前台 %s 同时启动全部插件，末位插件先达标即可起播",
+    async (quality) => {
+      const pluginIds = ["a", "b", "c", "d", "e", "f", "fast"];
+      const finish = new Map<string, (value: { pluginId: string; url: string }) => void>();
+      const resolve = vi.fn((attempt: SourceSelectionAttempt) => {
+        const id = pluginIds.find((id) => !attempt.skipPluginIds.includes(id))!;
+        return new Promise<{ pluginId: string; url: string }>((done) => finish.set(id, done));
+      });
+      const probe = vi.fn(async () => ({ success: true, data: hires }));
+      const selection = selectAudioSource(quality, resolve, { pluginIds, probe });
+      expect([...finish.keys()]).toEqual(pluginIds);
+      finish.get("fast")!({ pluginId: "fast", url: "fast" });
+      expect((await selection)?.source.pluginId).toBe("fast");
+      for (const id of pluginIds.slice(0, -1)) finish.get(id)!({ pluginId: id, url: id });
+      await flushPromises();
+      expect(probe).toHaveBeenCalledExactlyOnceWith("fast");
+      expect(resolve).toHaveBeenCalledTimes(pluginIds.length);
+    },
+  );
 
   it("预缓存等待较慢的高码率结果，前台已达标不会影响后台择优", async () => {
     const pluginIds = ["fast", "slow"];

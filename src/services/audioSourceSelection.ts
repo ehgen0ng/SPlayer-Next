@@ -10,6 +10,8 @@ const FOREGROUND_HIRES_WAIT_MS = 3_000;
 
 /** 一次选源所需的音质与已尝试来源 */
 export interface SourceSelectionAttempt {
+  /** 当前候选标识，同一个插件在不同平台可有多个候选 */
+  candidateId?: string;
   quality: QualityLevel;
   skipPluginIds: readonly string[];
   skipOfficialOnline: boolean;
@@ -20,8 +22,10 @@ export interface SourceSelectionAttempt {
 export interface SourceSelectionHost {
   pluginIds: readonly string[];
   pluginQualities?: ReadonlyMap<string, readonly QualityLevel[] | undefined>;
-  /** 下载与后台预缓存等待全部候选，前台达标后停止扩展请求 */
+  /** 下载与后台预缓存等待全部候选，前台有候选达标即返回 */
   waitForAll?: boolean;
+  /** 触发时将本次预载转为前台选源，独立于取消信号 */
+  foregroundSignal?: AbortSignal;
   probe: (url: string) => Promise<IpcResponse<AudioSourceProbe>>;
   track?: Pick<Track, "artists" | "duration">;
   verifyArtist?: boolean;
@@ -30,11 +34,11 @@ export interface SourceSelectionHost {
 }
 
 /**
- * 消除歌手名的大小写、空格和标点差异，不使用短名称子串匹配
- * @param name - 音频标签或平台歌手名
+ * 消除名称的大小写、空格和标点差异，保留版本文字
+ * @param name - 音频标签、歌手名或歌名
  * @returns 用于精确比较的名称
  */
-const normalizeArtist = (name: string): string =>
+export const normalizeSourceName = (name: string): string =>
   name
     .normalize("NFKD")
     .toLowerCase()
@@ -50,7 +54,7 @@ const normalizeArtist = (name: string): string =>
  */
 export const matchesAudioSource = (
   track: Pick<Track, "artists" | "duration">,
-  probe: AudioSourceProbe,
+  probe: Pick<AudioSourceProbe, "artist" | "duration">,
   verifyArtist = false,
   verifyDuration = false,
 ): boolean => {
@@ -64,23 +68,23 @@ export const matchesAudioSource = (
   )
     return false;
   if (!verifyArtist) return true;
-  const expected = track.artists.map((artist) => normalizeArtist(artist.name)).filter(Boolean);
+  const expected = track.artists.map((artist) => normalizeSourceName(artist.name)).filter(Boolean);
   const actual = probe.artist?.trim();
   if (!actual || expected.length === 0) return true;
   const names = [
     actual,
     ...actual.split(/\s+(?:feat\.?|ft\.?|featuring|with)\s+|[、,，;/|&()（）]+/iu),
   ]
-    .map(normalizeArtist)
+    .map(normalizeSourceName)
     .filter(Boolean);
   return expected.some((artist) => names.includes(artist));
 };
 
 /**
- * 前台限时优先 Hi-Res 并复用无损兜底，后台等待全部候选择优
+ * 后台等待全部候选择优，切入前台时复用已验证候选和在途请求
  * @param requested - 用户请求的音质
  * @param resolve - 按本轮重试状态解析下一个候选
- * @param host - 有序候选、平台探测和取消信号
+ * @param host - 有序候选、平台探测、切歌和取消信号
  * @returns 选中的候选及原始音质，取消或全部失败时为空
  */
 export const selectAudioSource = async <T extends { url: string; pluginId?: string }>(
@@ -89,6 +93,8 @@ export const selectAudioSource = async <T extends { url: string; pluginId?: stri
   host: SourceSelectionHost,
 ): Promise<{ source: T; quality: AudioQuality } | null> => {
   const { pluginIds, probe, signal } = host;
+  const foreground = host.waitForAll ? host.foregroundSignal : undefined;
+  const startedAt = Date.now();
   type Candidate = { source: T; quality: AudioQuality; rank: number };
   const reusable = new Map<string | null, Candidate>();
   const probes = new Map<string, Promise<AudioSourceProbe | null>>();
@@ -100,7 +106,10 @@ export const selectAudioSource = async <T extends { url: string; pluginId?: stri
    * @param rank - 当前请求档位
    * @returns 本轮该来源已验证的最佳候选
    */
-  const inspect = async (pluginId: string | null, rank: number): Promise<Candidate | null> => {
+  const inspectSourceLevel = async (
+    pluginId: string | null,
+    rank: number,
+  ): Promise<Candidate | null> => {
     if (finished || signal?.aborted) return null;
     const cached = reusable.get(pluginId);
     if (cached && cached.rank >= rank) return cached;
@@ -108,6 +117,7 @@ export const selectAudioSource = async <T extends { url: string; pluginId?: stri
     if (available && !available.includes(QUALITY_ORDER[rank])) return cached ?? null;
     try {
       const source = await resolve({
+        candidateId: pluginId ?? undefined,
         quality: QUALITY_ORDER[rank],
         skipPluginIds: pluginIds.filter((id) => id !== pluginId),
         skipOfficialOnline: pluginId !== null,
@@ -146,68 +156,96 @@ export const selectAudioSource = async <T extends { url: string; pluginId?: stri
     return cached ?? null;
   };
 
+  const attempts = new Map<number, Map<string | null, Promise<Candidate | null>>>();
   /**
-   * 收集本档插件结果，前台只保留两个在途候选并在实际音质达标时停止
+   * 接管时复用同档取址和探测，失败的请求也不重发
+   * @param id - 插件候选标识，空值代表原平台官方
+   * @param rank - 请求音质档位
+   * @returns 此候选在该档位的唯一任务
+   */
+  const inspect = (id: string | null, rank: number): Promise<Candidate | null> => {
+    if (!foreground) return inspectSourceLevel(id, rank);
+    let level = attempts.get(rank);
+    if (!level) {
+      level = new Map();
+      attempts.set(rank, level);
+    }
+    let task = level.get(id);
+    if (!task) {
+      task = inspectSourceLevel(id, rank);
+      level.set(id, task);
+    }
+    return task;
+  };
+
+  /**
+   * 并发检查本档全部插件，前台达标即返回，后台按音质和插件顺序择优
    * @param rank - 当前请求档位
+   * @param waitForAll - 是否等待同档全部候选
    * @returns 本轮已完成候选中的最佳结果
    */
-  const inspectPlugins = (rank: number): Promise<Candidate | null> =>
+  const inspectPlugins = (rank: number, waitForAll: boolean): Promise<Candidate | null> =>
     new Promise((resolveRound) => {
-      let next = 0;
-      let pending = 0;
       let settled = false;
       let best: Candidate | null = null;
       let bestIndex = Number.POSITIVE_INFINITY;
-      const concurrency = host.waitForAll ? pluginIds.length : 2;
       /** 收尾本档比较并清理外部取消监听 */
       const complete = (): void => {
         if (settled) return;
         settled = true;
         signal?.removeEventListener("abort", complete);
+        if (waitForAll) foreground?.removeEventListener("abort", complete);
         resolveRound(signal?.aborted ? null : best);
       };
-      /** 按顺序填充空闲请求位，完成后比较真实音质并决定是否继续 */
-      const launch = (): void => {
-        while (!settled && next < pluginIds.length && pending < concurrency) {
-          const index = next++;
-          const id = pluginIds[index];
-          pending++;
-          void inspect(id, rank).then((candidate) => {
-            pending--;
-            if (settled) return;
-            const comparison =
-              candidate && best ? compareAudioQuality(candidate.quality, best.quality) : 0;
-            if (candidate && (!best || comparison > 0 || (comparison === 0 && index < bestIndex))) {
-              best = candidate;
-              bestIndex = index;
-            }
-            if (!host.waitForAll && best && best.rank >= rank) complete();
-            else if (next === pluginIds.length && pending === 0) complete();
-            else launch();
-          });
-        }
-        if (pending === 0) complete();
-      };
+      if (signal?.aborted) return complete();
       signal?.addEventListener("abort", complete, { once: true });
-      if (signal?.aborted) complete();
-      else launch();
+      if (waitForAll) foreground?.addEventListener("abort", complete, { once: true });
+      void Promise.all(
+        pluginIds.map(async (id, index) => {
+          const candidate = await inspect(id, rank);
+          if (settled || !candidate) return;
+          const comparison = best ? compareAudioQuality(candidate.quality, best.quality) : 0;
+          if (!best || comparison > 0 || (comparison === 0 && index < bestIndex)) {
+            best = candidate;
+            bestIndex = index;
+          }
+          if (!waitForAll && candidate.rank >= rank) complete();
+        }),
+      ).then(complete);
     });
 
-  try {
+  /**
+   * 按当前等待策略选择音源，接管时先检查本轮已通过校验的最佳结果
+   * @param waitForAll - 是否仍在后台比较音质
+   * @returns 可用音源及真实音质
+   */
+  const select = async (
+    waitForAll: boolean,
+  ): Promise<{ source: T; quality: AudioQuality } | null> => {
     let firstRank = QUALITY_ORDER.indexOf(requested);
-    if (requested === "hi-res" && !host.waitForAll) {
+    let verified: Candidate | null = null;
+    if (!waitForAll && foreground?.aborted) {
+      for (const id of [...pluginIds, null]) {
+        const candidate = reusable.get(id);
+        if (!candidate) continue;
+        if (!verified || compareAudioQuality(candidate.quality, verified.quality) > 0)
+          verified = candidate;
+      }
+      if (verified && verified.rank >= firstRank)
+        return { source: verified.source, quality: verified.quality };
+    }
+    if (requested === "hi-res" && !waitForAll) {
       const losslessRank = QUALITY_ORDER.indexOf("lossless");
-      const sources = [...pluginIds, null];
       const fallback = await new Promise<Candidate | null>((resolveForeground) => {
-        let next = 0;
-        let pending = 0;
         let settled = false;
-        let expired = false;
-        let best: Candidate | null = null;
+        const remaining = Math.max(0, FOREGROUND_HIRES_WAIT_MS - (Date.now() - startedAt));
+        let expired = remaining === 0;
+        let best: Candidate | null = verified;
+        if (expired && best && best.rank >= losslessRank) return resolveForeground(best);
         const timer = setTimeout(() => {
           expired = true;
           if (best && best.rank >= losslessRank) complete();
-        }, FOREGROUND_HIRES_WAIT_MS);
+        }, remaining);
         /** 返回已验证候选并释放本轮计时器和取消监听 */
         const complete = (): void => {
           if (settled) return;
@@ -216,39 +254,31 @@ export const selectAudioSource = async <T extends { url: string; pluginId?: stri
           signal?.removeEventListener("abort", complete);
           resolveForeground(signal?.aborted ? null : best);
         };
-        /** 同时检查两个来源，有真实无损时不再向同一来源重复请求无损档 */
-        const launch = (): void => {
-          while (!settled && next < sources.length && pending < 2) {
-            if (sources[next] === null && pending > 0) break;
-            const id = sources[next++];
-            pending++;
-            void (async () => {
-              for (const rank of [firstRank, losslessRank]) {
-                const candidate = await inspect(id, rank);
-                if (settled || signal?.aborted) return;
-                if (
-                  candidate &&
-                  (!best || compareAudioQuality(candidate.quality, best.quality) > 0)
-                ) {
-                  best = candidate;
-                }
-                if (best && (best.rank >= firstRank || (expired && best.rank >= losslessRank))) {
-                  complete();
-                  return;
-                }
-                if (candidate && candidate.rank >= losslessRank) break;
-              }
-            })().finally(() => {
-              pending--;
-              if (settled) return;
-              if (next === sources.length && pending === 0) complete();
-              else launch();
-            });
+        /**
+         * 优先检查 Hi-Res，已有真实无损时跳过同一来源的无损请求
+         * @param id - 插件标识，空值表示官方兜底
+         */
+        const inspectSource = async (id: string | null): Promise<void> => {
+          for (const rank of [firstRank, losslessRank]) {
+            const candidate = await inspect(id, rank);
+            if (settled || signal?.aborted) return;
+            if (candidate && (!best || compareAudioQuality(candidate.quality, best.quality) > 0)) {
+              best = candidate;
+            }
+            if (best && (best.rank >= firstRank || (expired && best.rank >= losslessRank))) {
+              complete();
+              return;
+            }
+            if (candidate && candidate.rank >= losslessRank) return;
           }
         };
+        if (signal?.aborted) return complete();
         signal?.addEventListener("abort", complete, { once: true });
-        if (signal?.aborted) complete();
-        else launch();
+        void Promise.all(pluginIds.map(inspectSource)).then(async () => {
+          if (settled) return;
+          await inspectSource(null);
+          complete();
+        });
       });
       if (signal?.aborted) return null;
       if (fallback && fallback.rank >= losslessRank) {
@@ -257,16 +287,36 @@ export const selectAudioSource = async <T extends { url: string; pluginId?: stri
       firstRank = losslessRank - 1;
     }
     for (let rank = firstRank; rank >= 0; rank--) {
-      let best = await inspectPlugins(rank);
-      if (signal?.aborted) return null;
+      let best = await inspectPlugins(rank, waitForAll);
+      if (signal?.aborted || (waitForAll && foreground?.aborted)) return null;
       if (best && best.rank >= rank) return { source: best.source, quality: best.quality };
       const official = await inspect(null, rank);
-      if (signal?.aborted) return null;
+      if (signal?.aborted || (waitForAll && foreground?.aborted)) return null;
       if (official && (!best || compareAudioQuality(official.quality, best.quality) > 0))
         best = official;
       if (best && best.rank >= rank) return { source: best.source, quality: best.quality };
     }
     return null;
+  };
+
+  try {
+    if (foreground && !foreground.aborted) {
+      const wake = Promise.withResolvers<null>();
+      /** 唤醒正在等待插件或官方接口的预载，保留底层请求 */
+      const promote = (): void => wake.resolve(null);
+      foreground.addEventListener("abort", promote, { once: true });
+      signal?.addEventListener("abort", promote, { once: true });
+      try {
+        const result = await Promise.race([select(true), wake.promise]);
+        if (signal?.aborted) return null;
+        if (result || !foreground.aborted) return result;
+      } finally {
+        foreground.removeEventListener("abort", promote);
+        signal?.removeEventListener("abort", promote);
+      }
+    }
+    if (signal?.aborted) return null;
+    return await select(Boolean(host.waitForAll && !foreground?.aborted));
   } finally {
     finished = true;
   }

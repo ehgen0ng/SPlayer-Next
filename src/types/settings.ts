@@ -288,6 +288,8 @@ export interface PlayerSettings {
   songLevel: QualityLevel;
   /** 在线播放优先使用插件音源，失败时回退内置接口 */
   preferPluginSource: boolean;
+  /** 原平台没有完整音源时，允许插件在其他平台查找同曲 */
+  crossPlatformSource: boolean;
   /** 按音频标签排除歌手不符的插件音源 */
   verifySourceArtist: boolean;
   /** 排除实际时长与歌曲信息相差超过五秒的插件音源 */

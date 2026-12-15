@@ -110,6 +110,15 @@ const playerCategory: SettingCategory = {
           },
         },
         {
+          key: "crossPlatformSource",
+          type: "switch",
+          binding: { store: "settings", path: "player.crossPlatformSource" },
+          defaultValue: true,
+          action: async () => {
+            if (isPlatform(useStatusStore().currentTrack?.source)) await reloadCurrentTrack();
+          },
+        },
+        {
           key: "verifySourceArtist",
           type: "switch",
           binding: { store: "settings", path: "player.verifySourceArtist" },

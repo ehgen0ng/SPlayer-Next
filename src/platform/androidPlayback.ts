@@ -108,6 +108,7 @@ export const initAndroidPlayback = async (): Promise<() => void> => {
       () => [
         settings.player.songLevel,
         settings.player.preferPluginSource,
+        settings.player.crossPlatformSource,
         settings.player.allowTrialPlay,
         settings.player.preloadNextTrack,
         settings.player.verifySourceArtist,
@@ -118,6 +119,7 @@ export const initAndroidPlayback = async (): Promise<() => void> => {
         void invokeAndroid("android:preferences", {
           quality: settings.player.songLevel,
           preferPluginSource: settings.player.preferPluginSource,
+          crossPlatformSource: settings.player.crossPlatformSource,
           allowTrialPlay: settings.player.allowTrialPlay,
           preloadNextTrack: settings.player.preloadNextTrack,
           verifySourceArtist: settings.player.verifySourceArtist,

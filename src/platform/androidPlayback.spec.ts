@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
     player: {
       songLevel: "hq",
       preferPluginSource: true,
+      crossPlatformSource: true,
       allowTrialPlay: false,
       preloadNextTrack: true,
       verifySourceArtist: false,
@@ -87,6 +88,7 @@ beforeEach(() => {
     player: {
       songLevel: "hq",
       preferPluginSource: true,
+      crossPlatformSource: true,
       allowTrialPlay: false,
       preloadNextTrack: true,
       verifySourceArtist: false,
@@ -220,9 +222,16 @@ describe("车机播放偏好同步", () => {
       "android:preferences",
       expect.objectContaining({
         preloadNextTrack: true,
+        crossPlatformSource: true,
         verifySourceArtist: false,
         verifySourceDuration: false,
       }),
+    );
+    mocks.settings.player.crossPlatformSource = false;
+    await nextTick();
+    expect(mocks.invoke).toHaveBeenLastCalledWith(
+      "android:preferences",
+      expect.objectContaining({ crossPlatformSource: false }),
     );
     mocks.settings.player.preloadNextTrack = false;
     mocks.settings.player.verifySourceArtist = true;

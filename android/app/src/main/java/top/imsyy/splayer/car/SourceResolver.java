@@ -13,6 +13,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import org.json.JSONArray;
@@ -27,6 +28,44 @@ final class SourceResolver implements ResolvingDataSource.Resolver {
     private final LinkedHashMap<String, Resolved> resolved = new LinkedHashMap<>(4, 0.75f, true);
     private volatile int preferencesVersion;
     private final Set<String> preloadFailures = ConcurrentHashMap.newKeySet();
+
+    /** 仅保留下一首的选源请求，交接后由正式播放负责取消 */
+    private PendingSource preload;
+
+    private static final class PendingSource {
+        final String key;
+        final String id = UUID.randomUUID().toString();
+        final CompletableFuture<Object> result;
+        boolean promoted;
+
+        /**
+         * 调用一次共享选源，后台与正式加载线程可等待同一个结果
+         * @param key - 包含平台、歌曲及音质的缓存键
+         * @param track - 原始曲目
+         * @param preferences - 本轮选源偏好
+         * @param background - 是否由预载发起
+         */
+        PendingSource(String key, JSONObject track, JSONObject preferences, boolean background) {
+            this.key = key;
+            String quality = key.substring(key.lastIndexOf(':') + 1);
+            result = NodeRuntime.invoke("android:resolve",
+                new JSONArray().put(track).put(quality).put(preferences).put(id).put(background));
+        }
+
+        /** 前台接管和原生预载重置的顺序不固定，同一请求只切换一次 */
+        void promote() {
+            if (promoted) return;
+            promoted = true;
+            NodeRuntime.publish("android:promoteSource", id);
+        }
+
+        /** 同时释放原生等待和共享选源的在途工作 */
+        void cancel() {
+            if (result.isCancelled()) return;
+            result.cancel(false);
+            NodeRuntime.publish("android:cancelSource", id);
+        }
+    }
 
     private static final class Resolved {
         final Uri uri;
@@ -68,7 +107,7 @@ final class SourceResolver implements ResolvingDataSource.Resolver {
     }
 
     /**
-     * 更新选源偏好并作废旧地址，预载开关变化不影响正在播放的歌曲
+     * 选源偏好改变时作废旧地址和在途预载，预载开关变化不影响正在播放的歌曲
      * @param value - 前端同步或服务恢复的设置
      * @return 音质或选源规则是否改变
      */
@@ -76,11 +115,13 @@ final class SourceResolver implements ResolvingDataSource.Resolver {
         synchronized (resolved) {
             boolean changed = !preferences.optString("quality").equals(value.optString("quality"))
                 || preferences.optBoolean("preferPluginSource") != value.optBoolean("preferPluginSource")
+                || preferences.optBoolean("crossPlatformSource", true) != value.optBoolean("crossPlatformSource", true)
                 || preferences.optBoolean("allowTrialPlay") != value.optBoolean("allowTrialPlay")
                 || preferences.optBoolean("verifySourceArtist") != value.optBoolean("verifySourceArtist")
                 || preferences.optBoolean("verifySourceDuration", true) != value.optBoolean("verifySourceDuration", true);
             preferences = value;
             if (changed) {
+                resetPreload(null);
                 preferencesVersion++;
                 resolved.clear();
             }
@@ -108,11 +149,27 @@ final class SourceResolver implements ResolvingDataSource.Resolver {
      */
     void markPreloadFailure(String key) { preloadFailures.add(key); }
 
+    /**
+     * 在原生预载线程被释放前，保留即将播放的同曲请求
+     * @param nextKey - 要切入的缓存键，其他上下文变化传空
+     */
+    void resetPreload(String nextKey) {
+        synchronized (resolved) {
+            if (preload == null) return;
+            if (preload.key.equals(nextKey)) {
+                preload.promote();
+            } else {
+                preload.cancel();
+                preload = null;
+            }
+        }
+    }
+
     /** 新播放上下文允许重试，失败集合最多保留当前队列中的曲目 */
     void clearPreloadFailures() { preloadFailures.clear(); }
 
     /**
-     * 解析缓存缺失片段所需的网络地址
+     * 解析未缓存的音频，正式播放可接管同一曲目与音质的预载请求
      * @param spec - 保留读取范围、稳定缓存键和后台预载标记的请求
      * @return 带真实网络地址的请求
      */
@@ -122,21 +179,41 @@ final class SourceResolver implements ResolvingDataSource.Resolver {
         long bytes = ContentMetadata.getContentLength(cache.getContentMetadata(key));
         if (bytes > 0 && cache.isCached(key, 0, bytes)) return spec;
         if (preloadFailures.contains(key)) throw new IOException("本轮预载未找到可用音源");
+        boolean background = Boolean.TRUE.equals(spec.customData);
+        PendingSource request;
+        int version;
+        JSONObject track;
         Resolved value;
-        synchronized (resolved) { value = resolved.get(key); }
-        if (value != null && value.expires > android.os.SystemClock.elapsedRealtime()) {
-            return spec.buildUpon().setUri(value.uri).setKey(value.cacheKey).build();
+        synchronized (resolved) {
+            value = resolved.get(key);
+            if (value != null && value.expires > android.os.SystemClock.elapsedRealtime()) {
+                return spec.buildUpon().setUri(value.uri).setKey(value.cacheKey).build();
+            }
+            track = tracks.get(key);
+            if (track == null) throw new IOException("曲目已移出播放队列");
+            version = preferencesVersion;
+            if (!background && preload != null && preload.key.equals(key)) {
+                request = preload;
+                preload = null;
+                request.promote();
+            } else {
+                request = new PendingSource(key, track, preferences, background);
+                if (background) preload = request;
+            }
         }
-        JSONObject track = tracks.get(key);
-        if (track == null) throw new IOException("曲目已移出播放队列");
-        String quality = key.substring(key.lastIndexOf(':') + 1);
-        String requestId = UUID.randomUUID().toString();
-        int version = preferencesVersion;
         try {
-            Object response = NodeRuntime.invoke("android:resolve",
-                new JSONArray().put(track).put(quality).put(preferences).put(requestId)
-                    .put(Boolean.TRUE.equals(spec.customData))).get(60, TimeUnit.SECONDS);
-            JSONObject result = (JSONObject) response;
+            JSONObject result = (JSONObject) request.result.get(60, TimeUnit.SECONDS);
+            // 地址可能在等待慢插件期间失效，此时仅由正式播放重新取址一次
+            if (!background && request.promoted && result.optBoolean("ok")
+                && reuseDurationMs(result.optLong("refreshAt"), System.currentTimeMillis()) == 0) {
+                synchronized (resolved) {
+                    if (version != preferencesVersion || Thread.currentThread().isInterrupted()
+                        || !tracks.containsKey(key)) throw new IOException("音源解析已取消");
+                    request = new PendingSource(key, track, preferences, false);
+                }
+                result = (JSONObject) request.result.get(60, TimeUnit.SECONDS);
+            }
+            if (!tracks.containsKey(key)) throw new IOException("曲目已移出播放队列");
             if (!result.getBoolean("ok")) throw new FileNotFoundException(result.getString("errorCode"));
             // 试听使用独立缓存身份，每次播放仍先经过选源与试听权限检查
             String actualKey = cacheKey(track, result.getString("cacheQuality"))
@@ -146,8 +223,10 @@ final class SourceResolver implements ResolvingDataSource.Resolver {
             String scheme = value.uri.getScheme();
             if (!"https".equals(scheme) && !"http".equals(scheme)) throw new IOException("音源不是 HTTP 地址");
             synchronized (resolved) {
-                if (version != preferencesVersion || Thread.currentThread().isInterrupted())
+                if (version != preferencesVersion || Thread.currentThread().isInterrupted()
+                    || (background && (request.promoted || preload != request)))
                     throw new IOException("音源解析已取消");
+                if (background) preload = null;
                 resolved.put(key, value);
                 while (resolved.size() > 4) resolved.remove(resolved.keySet().iterator().next());
             }
@@ -160,7 +239,12 @@ final class SourceResolver implements ResolvingDataSource.Resolver {
         } catch (Exception error) {
             throw new IOException("音源解析失败", error);
         } finally {
-            NodeRuntime.publish("android:cancelSource", requestId);
+            synchronized (resolved) {
+                if (!background || !request.promoted) {
+                    if (preload == request) preload = null;
+                    request.cancel();
+                }
+            }
         }
     }
 

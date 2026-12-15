@@ -164,6 +164,7 @@ export const useSettingsStore = defineStore(
       reverseSpectrum: false,
       songLevel: "hi-res",
       preferPluginSource: true,
+      crossPlatformSource: true,
       verifySourceArtist: false,
       verifySourceDuration: true,
       allowTrialPlay: false,
@@ -404,6 +405,7 @@ export const useSettingsStore = defineStore(
           appearance: AppearanceSettings;
           player: PlayerSettings;
         };
+        if (typeof player.crossPlatformSource !== "boolean") player.crossPlatformSource = true;
         if (typeof player.verifySourceArtist !== "boolean") player.verifySourceArtist = false;
         if (typeof player.verifySourceDuration !== "boolean") player.verifySourceDuration = true;
         lyric.lyricSourceOrder = reconcileOrder(lyric.lyricSourceOrder, ALL_PLATFORMS);

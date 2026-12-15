@@ -123,6 +123,7 @@ describe("车机选源 IPC 入口", () => {
     await dispatch("android:resolve", [track, "hq", preferences, "default"]);
     expect(mocks.resolve.mock.calls[0][0].getSettings()).toEqual({
       ...preferences,
+      crossPlatformSource: true,
       verifySourceArtist: false,
       verifySourceDuration: true,
     });
@@ -135,7 +136,12 @@ describe("车机选源 IPC 入口", () => {
     [false, false],
   ])("歌手校验 %s、时长校验 %s 穿过入口后仍保留原值", async (artist, duration) => {
     mocks.resolve.mockResolvedValue(resolved);
-    const settings = { ...preferences, verifySourceArtist: artist, verifySourceDuration: duration };
+    const settings = {
+      ...preferences,
+      crossPlatformSource: false,
+      verifySourceArtist: artist,
+      verifySourceDuration: duration,
+    };
     await dispatch("android:resolve", [track, "hq", settings, "explicit"]);
     expect(mocks.resolve.mock.calls[0][0].getSettings()).toEqual(settings);
   });
@@ -150,6 +156,27 @@ describe("车机选源 IPC 入口", () => {
       ]),
     ).toThrow();
     expect(mocks.resolve).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("原生切歌接管同一轮选源，接管后音源不可用为 %s", async (unavailable) => {
+    const pending = Promise.withResolvers<unknown>();
+    mocks.resolve.mockReturnValueOnce(pending.promise);
+    const preload = dispatch("android:resolve", [track, "hq", preferences, "next", true]);
+    await flushPromises();
+    const options = mocks.resolve.mock.calls[0]![4];
+    mocks.events.get("android:promoteSource")!("other");
+    expect(options.foregroundSignal.aborted).toBe(false);
+    mocks.events.get("android:promoteSource")!("next");
+    expect(options.foregroundSignal.aborted).toBe(true);
+    expect(options.signal.aborted).toBe(false);
+    if (unavailable) {
+      pending.resolve({ ok: false, errorCode: "NETEASE_UNAVAILABLE" });
+      await expect(preload).rejects.toThrow("NETEASE_UNAVAILABLE");
+    } else {
+      pending.resolve(resolved);
+      await expect(preload).resolves.toMatchObject({ url: resolved.url });
+    }
+    expect(mocks.resolve).toHaveBeenCalledOnce();
   });
 
   it("预载不取消当前找源，取消其中一个请求不影响另一个", async () => {

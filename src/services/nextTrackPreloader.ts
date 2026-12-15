@@ -29,6 +29,11 @@ export interface NextTrackPreloadResult {
   /** 仅在 AutoMix 就绪时存在，使用当前曲的展示时间轴 */
   autoMixStartMs?: number;
   source: ResolvedTrackSource | null;
+  /** 切歌早于选源完成时，由播放器继续等待并负责取消 */
+  selection?: {
+    abort: AbortController;
+    result: Promise<{ source: ResolvedTrackSource | null; error?: string }>;
+  };
   contextKey: string;
 }
 
@@ -37,6 +42,11 @@ let nativePreloadId: string | null = null;
 let preloadAbort: AbortController | null = null;
 let preloadCompletion: Promise<void> | null = null;
 let cachedResult: NextTrackPreloadResult | null = null;
+let selecting: {
+  contextKey: string;
+  foreground: AbortController;
+  selection: NonNullable<NextTrackPreloadResult["selection"]>;
+} | null = null;
 /** 当前播放轮次只持有已有队列引用和一个候选位置 */
 let round: {
   queue: readonly Track[];
@@ -65,6 +75,7 @@ const buildContextKey = (track: Track): string => {
   const parts = [
     track.id,
     track.source,
+    track.extId ?? "",
     track.serverId ?? "",
     track.originalId ?? "",
     track.serverRevision ?? "",
@@ -79,12 +90,14 @@ const buildContextKey = (track: Track): string => {
     JSON.stringify(settings.preset.skipTrackKeywords),
     settings.player.songLevel,
     settings.player.preferPluginSource,
+    settings.player.crossPlatformSource,
     settings.player.verifySourceArtist,
     settings.player.verifySourceDuration,
     settings.player.transitionMode,
     settings.player.transitionPreference,
+    // 切歌时队列位置已前移，交接前仍以实际播放中的曲目为准
     ...(settings.player.transitionMode === "automix"
-      ? [isAutoMixReady(), status.speed, status.pitch, status.currentTrack?.id]
+      ? [isAutoMixReady(), status.speed, status.pitch, useMediaStore().track?.id]
       : []),
     settings.player.allowTrialPlay,
     streaming.activeServerId ?? "",
@@ -128,6 +141,7 @@ const preloadCover = async (url: string): Promise<void> => {
  */
 const clearPreloadAttempt = (): void => {
   currentToken++;
+  selecting = null;
   preloadAbort?.abort();
   preloadAbort = null;
   if (nativePreloadId) void window.api.player.cancelPrepared(nativePreloadId).catch(console.warn);
@@ -169,7 +183,7 @@ export const getPreloadPlaybackIndex = (): number | undefined => {
 /**
  * 消费预载结果
  * @param track - 正在切入播放的目标歌曲
- * @returns 已完成选源的地址或完整缓存及可选原生槽位，未命中时为空
+ * @returns 可接管的选源任务、音源地址或预载槽位，未命中时为空
  */
 export const consumePreloadedTrack = (track: Track): NextTrackPreloadResult | null => {
   if (!useSettingsStore().player.preloadNextTrack) {
@@ -177,6 +191,18 @@ export const consumePreloadedTrack = (track: Track): NextTrackPreloadResult | nu
     return null;
   }
   const currentKey = buildContextKey(track);
+  if (selecting && selecting.contextKey === currentKey && round?.queue === queue.queue.value) {
+    const { foreground, selection } = selecting;
+    // 切断后台回调对槽位的所有权，保留同一轮的请求和探测
+    currentToken++;
+    selecting = null;
+    preloadAbort = null;
+    preloadCompletion = null;
+    nativePreloadId = null;
+    round = null;
+    foreground.abort();
+    return { trackId: track.id, contextKey: currentKey, source: null, selection };
+  }
   if (!cachedResult) {
     invalidateNextTrackPreload();
     return null;
@@ -358,19 +384,33 @@ export const scheduleNextTrackPreload = (): void => {
           void preloadCover(candidateTrack.cover);
         }
         // 音源预拉取
-        let unavailable = false;
-        let source = await resolveTrackSource(candidateTrack, {
+        let resolutionError: string | undefined;
+        const foreground = new AbortController();
+        const result = resolveTrackSource(candidateTrack, {
           waitForAll: true,
+          foregroundSignal: foreground.signal,
           silent: true,
           signal: abort.signal,
           onError: (error) => {
-            unavailable = isPreloadUnavailable(error);
+            resolutionError = error;
           },
-        });
+        }).then(
+          (source) => ({ source, error: resolutionError }),
+          (error: unknown) => ({
+            source: null,
+            error: error instanceof Error ? error.message : String(error),
+          }),
+        );
+        if (isPlatform(candidateTrack.source)) {
+          selecting = { contextKey, foreground, selection: { abort, result } };
+        }
+        const resolved = await result;
         if (token !== currentToken) return null;
+        selecting = null;
+        let source = resolved.source;
         if (!source) {
           clearPreloadAttempt();
-          if (!unavailable) return null;
+          if (!resolved.error || !isPreloadUnavailable(resolved.error)) return null;
           active.failed = true;
           active.index = fallback;
           return fallback < 0 ? -1 : (getNextTrackCandidate(context, fallback)?.index ?? -1);
@@ -474,6 +514,7 @@ export const installNextTrackPreloadWatchers = (): void => {
       settings.system.cache.songCache.cacheStreaming,
       settings.player.songLevel,
       settings.player.preferPluginSource,
+      settings.player.crossPlatformSource,
       settings.player.verifySourceArtist,
       settings.player.verifySourceDuration,
       settings.player.allowTrialPlay,

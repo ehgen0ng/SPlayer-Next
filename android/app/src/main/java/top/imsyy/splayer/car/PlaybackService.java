@@ -525,7 +525,7 @@ public final class PlaybackService extends MediaSessionService {
                     case "android:playAt": {
                         int index = args.getInt(0);
                         if (index < 0 || index >= player.getMediaItemCount()) throw new IllegalArgumentException("队列索引无效");
-                        preloader.reset();
+                        preloader.reset(player.getMediaItemAt(index));
                         setMode("queue");
                         player.seekTo(index, 0);
                         player.prepare();

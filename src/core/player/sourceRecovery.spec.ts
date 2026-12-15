@@ -209,6 +209,58 @@ describe("插件优先按实际解码音质换源", () => {
     });
   });
 
+  it.each([false, true])("接管预载不重复取址，接管后停止为 %s", async (stop) => {
+    const abort = new AbortController();
+    const pending = Promise.withResolvers<unknown>();
+    mocks.consume.mockReturnValueOnce({
+      trackId: "next",
+      source: null,
+      selection: { abort, result: pending.promise },
+    });
+    const loading = player.playAtIndex(1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.load).not.toHaveBeenCalled();
+    if (stop) await player.stop();
+    expect(abort.signal.aborted).toBe(stop);
+    pending.resolve({
+      source: {
+        source: "https://plugin/b.flac",
+        provider: "plugin",
+        pluginId: "b",
+        verifiedQuality: lossless,
+        fromCache: false,
+      },
+    });
+    await loading;
+    expect(mocks.pluginResolve).not.toHaveBeenCalled();
+    expect(mocks.request).not.toHaveBeenCalled();
+    expect(mocks.load).toHaveBeenCalledTimes(stop ? 0 : 1);
+    expect(mocks.play).toHaveBeenCalledTimes(stop ? 0 : 1);
+    if (!stop) expect(status.currentSource).toBe("https://plugin/b.flac");
+  });
+
+  it("连续切歌时迟到的预载结果不能抢回播放", async () => {
+    const abort = new AbortController();
+    const pending = Promise.withResolvers<unknown>();
+    mocks.consume.mockReturnValueOnce({
+      trackId: "next",
+      source: null,
+      selection: { abort, result: pending.promise },
+    });
+    const first = player.playAtIndex(1);
+    await vi.advanceTimersByTimeAsync(0);
+    await player.playAtIndex(0);
+    expect(abort.signal.aborted).toBe(true);
+    pending.resolve({
+      source: { source: "https://plugin/late.flac", provider: "plugin", fromCache: false },
+    });
+    await first;
+    expect(mocks.load).toHaveBeenCalledOnce();
+    expect(mocks.play).toHaveBeenCalledOnce();
+    expect(status.playIndex).toBe(0);
+    expect(status.currentSource).not.toBe("https://plugin/late.flac");
+  });
+
   it.each(["netease", "qqmusic", "kugou"] as const)(
     "%s 跳过伪装成 FLAC 的 MP3，实际无损达标后直接起播",
     async (source) => {

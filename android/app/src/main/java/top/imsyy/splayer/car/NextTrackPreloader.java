@@ -86,8 +86,13 @@ final class NextTrackPreloader implements Player.Listener, PreloadManagerListene
         restart();
     }
 
-    /** 清除旧队列和旧设置的预载结果，用户主动选歌时允许重新尝试 */
-    void reset() {
+    /**
+     * 释放旧预载，正式切入同一首时把未完成的选源留给播放器
+     * @param next - 切入的队列项，停止或重建队列时为空
+     */
+    void reset(@Nullable MediaItem next) {
+        resolver.resetPreload(next == null || next.localConfiguration == null
+            ? null : next.localConfiguration.customCacheKey);
         generation = UUID.randomUUID().toString();
         if (pending != null) pending.complete(JSONObject.NULL);
         pending = null;
@@ -103,7 +108,7 @@ final class NextTrackPreloader implements Player.Listener, PreloadManagerListene
 
     /** 从更新后的播放上下文开始新一轮预载 */
     private void restart() {
-        reset();
+        reset(null);
         advance();
     }
 
@@ -250,7 +255,8 @@ final class NextTrackPreloader implements Player.Listener, PreloadManagerListene
             skipKnownUnavailable();
             return;
         }
-        restart();
+        reset(item);
+        advance();
     }
 
     /**
@@ -270,7 +276,7 @@ final class NextTrackPreloader implements Player.Listener, PreloadManagerListene
      * @param state - 原生播放状态
      */
     @Override public void onPlaybackStateChanged(int state) {
-        if (state == Player.STATE_IDLE && player.getPlayerError() == null) reset();
+        if (state == Player.STATE_IDLE && player.getPlayerError() == null) reset(null);
         else if (state == Player.STATE_READY) advance();
     }
 
@@ -285,7 +291,7 @@ final class NextTrackPreloader implements Player.Listener, PreloadManagerListene
     /** 结束服务时取消预载并释放工作线程，清除当前轮次的失败记录 */
     void release() {
         released = true;
-        reset();
+        reset(null);
         handler.removeCallbacksAndMessages(null);
         player.removeListener(this);
         manager.release();

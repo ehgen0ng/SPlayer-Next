@@ -18,6 +18,8 @@ import { handleError } from "@/utils/errors";
 export interface ResolveTrackSourceOptions {
   /** 后台预缓存等待全部候选比较，前台默认取得达标结果后起播 */
   waitForAll?: boolean;
+  /** 触发时将本次预载转为前台选源，独立于取消信号 */
+  foregroundSignal?: AbortSignal;
   /** 本次换源尝试的音质，省略时使用播放设置 */
   quality?: QualityLevel;
   /** 已下载文件加载失败时跳过，继续解析缓存或在线音源 */
@@ -67,6 +69,7 @@ const onlineHost: OnlineSourceHost = {
     return { authenticated: user.isLoggedIn, validate: () => user.fetchStatus() };
   },
   resolvePlugin: (args) => window.api.plugins.resolveUrl(args),
+  searchPlugin: (args) => window.api.plugins.search(args),
 };
 
 export type { OnlineResolveResult } from "./onlineSource";

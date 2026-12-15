@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
       preloadNextTrack: true,
       songLevel: "hq",
       preferPluginSource: false,
+      crossPlatformSource: true,
       allowTrialPlay: false,
       transitionMode: "crossfade",
       transitionPreference: "standard",
@@ -82,10 +83,17 @@ describe("下一曲真实预载", () => {
     vi.clearAllMocks();
     mocks.resolve.mockReset();
     mocks.probe.mockReset();
-    mocks.status = reactive({ ...mocks.status, state: "playing", trackLoading: false });
+    mocks.status = reactive({
+      ...mocks.status,
+      currentTrack: { id: "current" },
+      playIndex: 0,
+      state: "playing",
+      trackLoading: false,
+    });
     mocks.settings = reactive(mocks.settings);
     mocks.settings.player.preloadNextTrack = true;
     mocks.settings.player.preferPluginSource = false;
+    mocks.settings.player.crossPlatformSource = true;
     mocks.settings.player.songLevel = "hq";
     mocks.settings.player.transitionMode = "crossfade";
     mocks.settings.player.transitionPreference = "standard";
@@ -247,6 +255,66 @@ describe("下一曲真实预载", () => {
     expect(mocks.cancel).not.toHaveBeenCalled();
   });
 
+  it.each(["crossfade", "automix"])(
+    "%s 切到同一首歌时仅移交一次选源，后台不再启动缓存和解码",
+    async (mode) => {
+      mocks.settings.player.transitionMode = mode;
+      const pending = Promise.withResolvers<unknown>();
+      mocks.resolve.mockReturnValueOnce(pending.promise);
+      const preloader = await import("./nextTrackPreloader");
+      preloader.scheduleNextTrackPreload();
+      await flushPromises();
+      const options = mocks.resolve.mock.calls[0]![1];
+      expect(options.waitForAll).toBe(true);
+      expect(options.foregroundSignal.aborted).toBe(false);
+      mocks.status.playIndex = 1;
+      mocks.status.currentTrack = mocks.candidate.track;
+      const result = preloader.consumePreloadedTrack(mocks.candidate.track as Track);
+      expect(result?.selection?.abort.signal).toBe(options.signal);
+      expect(options.foregroundSignal.aborted).toBe(true);
+      expect(preloader.consumePreloadedTrack(mocks.candidate.track as Track)).toBeNull();
+      expect(options.signal.aborted).toBe(false);
+      const source = { source: "https://music/a", provider: "plugin", cacheRequest: vi.fn() };
+      pending.resolve(source);
+      await expect(result?.selection?.result).resolves.toMatchObject({ source });
+      await flushPromises();
+      expect(source.cacheRequest).not.toHaveBeenCalled();
+      expect(mocks.prepare).not.toHaveBeenCalled();
+      expect(mocks.resolve).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("已移交的选源失败后将错误交给当前播放请求", async () => {
+    const pending = Promise.withResolvers<null>();
+    mocks.resolve.mockReturnValueOnce(pending.promise);
+    const preloader = await import("./nextTrackPreloader");
+    preloader.scheduleNextTrackPreload();
+    await flushPromises();
+    const result = preloader.consumePreloadedTrack(mocks.candidate.track as Track);
+    pending.reject(new Error("URL_RESOLVE_FAILED"));
+    await expect(result?.selection?.result).resolves.toEqual({
+      source: null,
+      error: "URL_RESOLVE_FAILED",
+    });
+    expect(mocks.resolve).toHaveBeenCalledOnce();
+  });
+
+  it.each(["歌曲", "音质", "队列"])("%s 不匹配时取消后台选源", async (change) => {
+    const pending = Promise.withResolvers<null>();
+    mocks.resolve.mockReturnValueOnce(pending.promise);
+    const preloader = await import("./nextTrackPreloader");
+    preloader.scheduleNextTrackPreload();
+    await flushPromises();
+    const options = mocks.resolve.mock.calls[0]![1];
+    if (change === "音质") mocks.settings.player.songLevel = "lossless";
+    if (change === "队列") mocks.queue = [...mocks.queue];
+    const track = change === "歌曲" ? mocks.queue[0]! : (mocks.candidate.track as Track);
+    expect(preloader.consumePreloadedTrack(track)).toBeNull();
+    expect(options.signal.aborted).toBe(true);
+    expect(options.foregroundSignal.aborted).toBe(false);
+    pending.resolve(null);
+  });
+
   it("选源期间作废后，迟到结果不能继续缓存", async () => {
     let finish!: (result: unknown) => void;
     const cacheRequest = vi.fn();
@@ -275,25 +343,28 @@ describe("下一曲真实预载", () => {
     expect(mocks.resolve).toHaveBeenCalledOnce();
   });
 
-  it("切换音源优先级后取消旧预载并重新解析", async () => {
-    mocks.resolve.mockResolvedValue({
-      source: "C:/cache/next.bin",
-      provider: "cache",
-      fromCache: true,
-    });
-    const preloader = await import("./nextTrackPreloader");
-    preloader.installNextTrackPreloadWatchers();
-    preloader.scheduleNextTrackPreload();
-    await flushPromises();
-    const previous = preloader.peekPreparedTrack(mocks.candidate.track as Track)!;
-    mocks.settings.player.preferPluginSource = true;
-    await flushPromises();
-    expect(mocks.resolve).toHaveBeenCalledTimes(2);
-    expect(mocks.cancel).toHaveBeenCalledWith(previous.preparedId);
-    expect(preloader.peekPreparedTrack(mocks.candidate.track as Track)?.preparedId).not.toBe(
-      previous.preparedId,
-    );
-  });
+  it.each(["preferPluginSource", "crossPlatformSource"] as const)(
+    "切换 %s 后取消旧预载并重新解析",
+    async (key) => {
+      mocks.resolve.mockResolvedValue({
+        source: "C:/cache/next.bin",
+        provider: "cache",
+        fromCache: true,
+      });
+      const preloader = await import("./nextTrackPreloader");
+      preloader.installNextTrackPreloadWatchers();
+      preloader.scheduleNextTrackPreload();
+      await flushPromises();
+      const previous = preloader.peekPreparedTrack(mocks.candidate.track as Track)!;
+      mocks.settings.player[key] = !mocks.settings.player[key];
+      await flushPromises();
+      expect(mocks.resolve).toHaveBeenCalledTimes(2);
+      expect(mocks.cancel).toHaveBeenCalledWith(previous.preparedId);
+      expect(preloader.peekPreparedTrack(mocks.candidate.track as Track)?.preparedId).not.toBe(
+        previous.preparedId,
+      );
+    },
+  );
 
   it("已下载歌曲直接准备原生预载槽位", async () => {
     mocks.resolve.mockResolvedValueOnce({

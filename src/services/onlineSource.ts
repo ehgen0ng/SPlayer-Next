@@ -1,6 +1,6 @@
 import type { AudioQuality, AudioSourceProbe, IpcResponse, Track } from "@shared/types/player";
 import type { AudioSourcePreferences } from "@shared/types/audioSource";
-import { isPlatform as isOnlinePlatform, type Platform } from "@shared/types/platform";
+import { isPlatform as isOnlinePlatform } from "@shared/types/platform";
 import type { PluginInfo, PluginsApi } from "@shared/types/plugin";
 import type { QualityLevel } from "@/utils/quality";
 import { resolveNeteaseUrl, type NeteaseSessionRecovery } from "@/apis/song/netease";
@@ -8,6 +8,7 @@ import { resolveQQMusicUrl } from "@/apis/song/qqmusic";
 import { resolveKugouUrl } from "@/apis/song/kugou";
 import { ErrorCode } from "@shared/types/errors";
 import { matchesAudioSource, selectAudioSource } from "./audioSourceSelection";
+import { getCrossPlatformCandidates, PLATFORM_TO_PLUGIN_SOURCE } from "./crossPlatformSource";
 import { pluginSourceHealth } from "./pluginSourceHealth";
 
 export interface OnlineSourceHost {
@@ -15,22 +16,18 @@ export interface OnlineSourceHost {
   getPlugins: () => { list: PluginInfo[]; orderedList: PluginInfo[] };
   getNeteaseSession: () => NeteaseSessionRecovery;
   resolvePlugin: PluginsApi["resolveUrl"];
+  searchPlugin: PluginsApi["search"];
 }
 
 export interface OnlineSourceOptions {
   /** 后台预缓存等待同档全部候选择优 */
   waitForAll?: boolean;
+  /** 触发时将本次预载转为前台选源，独立于取消信号 */
+  foregroundSignal?: AbortSignal;
   signal?: AbortSignal;
   skipPluginIds?: readonly string[];
   skipOfficialOnline?: boolean;
 }
-
-/** 在线平台对应的既有插件来源标识 */
-const PLATFORM_TO_PLUGIN_SOURCE: Record<Platform, string> = {
-  netease: "wy",
-  qqmusic: "tx",
-  kugou: "kg",
-};
 
 /** 在线 URL 解析结果 */
 export type OnlineResolveResult =
@@ -76,6 +73,7 @@ export const getSourcePlugins = (track: Track, plugins: readonly PluginInfo[]): 
  * @param quality - 请求的音质档位，默认 hq
  * @param skipPluginIds - 本轮音源恢复中已失败的插件标识
  * @param signal - 取消信号，停止后续插件尝试
+ * @param onlyPluginId - 并发选源时仅调用当前候选对应的插件
  * @returns 音频地址或解析失败原因
  */
 export const resolveByPlugin = async (
@@ -84,13 +82,18 @@ export const resolveByPlugin = async (
   quality: QualityLevel = "hq",
   skipPluginIds: readonly string[] = [],
   signal?: AbortSignal,
+  onlyPluginId?: string,
 ): Promise<OnlineResolveResult> => {
   const fail = (errorCode: ErrorCode): OnlineResolveResult => ({ ok: false, errorCode });
   if (signal?.aborted) return fail(ErrorCode.URL_RESOLVE_FAILED);
   const plugins = host.getPlugins();
   if (track.source === "plugin") {
     const origin = track.plugin;
-    if (!origin || skipPluginIds.includes(origin.pluginId)) {
+    if (
+      !origin ||
+      (onlyPluginId !== undefined && origin.pluginId !== onlyPluginId) ||
+      skipPluginIds.includes(origin.pluginId)
+    ) {
       return fail(ErrorCode.NO_PLUGIN_AVAILABLE);
     }
     const plugin = plugins.list.find((info) => info.manifest.id === origin.pluginId);
@@ -133,7 +136,9 @@ export const resolveByPlugin = async (
   if (!pluginSource) return fail(ErrorCode.URL_RESOLVE_FAILED);
   const skip = new Set(skipPluginIds);
   const candidates = getSourcePlugins(track, plugins.orderedList).filter(
-    (info) => !skip.has(info.manifest.id),
+    (info) =>
+      (onlyPluginId === undefined || info.manifest.id === onlyPluginId) &&
+      !skip.has(info.manifest.id),
   );
   if (candidates.length === 0) return fail(ErrorCode.NO_PLUGIN_AVAILABLE);
   // 补齐平台字段，QQ 的媒体文件标识不能用歌曲 ID 替代
@@ -200,34 +205,20 @@ export const resolveByPlugin = async (
 };
 
 /**
- * 按音源偏好解析在线播放地址，失败时尝试另一种音源
- * @param host - 平台提供的账号、插件和设置
- * @param track - 要解析的 track
- * @param songLevel - 在线歌曲音质档位
- * @param options - 本轮恢复中需要跳过的内置接口和插件
- * @returns 音频地址及来源，或解析失败原因
+ * 仅向原平台请求内置音源，保留试听权限及平台错误
+ * @param host - 平台账号与播放设置
+ * @param track - 原始在线曲目
+ * @param songLevel - 请求音质
+ * @returns 内置音源、允许的试听或失败原因
  */
-export const resolveOnlineUrl = async (
+const resolveOfficialUrl = async (
   host: OnlineSourceHost,
   track: Track,
   songLevel: QualityLevel,
-  options: OnlineSourceOptions = {},
 ): Promise<OnlineResolveResult> => {
-  const settings = host.getSettings();
-  let pluginResolved: OnlineResolveResult | undefined;
-  if (settings.preferPluginSource) {
-    pluginResolved = await resolveByPlugin(
-      host,
-      track,
-      songLevel,
-      options.skipPluginIds ?? [],
-      options.signal,
-    );
-    if (pluginResolved.ok) return pluginResolved;
-  }
   let trial: { url: string; refreshAt?: number } | null = null;
   let officialErrorCode: ErrorCode | null = null;
-  if (track.source === "netease" && !options.skipOfficialOnline) {
+  if (track.source === "netease") {
     try {
       const resolved = await resolveNeteaseUrl(track, songLevel, host.getNeteaseSession());
       if (!resolved.available) {
@@ -248,7 +239,7 @@ export const resolveOnlineUrl = async (
       officialErrorCode = ErrorCode.NETWORK_ERROR;
     }
   }
-  if (track.source === "qqmusic" && !options.skipOfficialOnline) {
+  if (track.source === "qqmusic") {
     try {
       const resolved = await resolveQQMusicUrl(track, songLevel);
       if (!resolved.available) {
@@ -263,7 +254,7 @@ export const resolveOnlineUrl = async (
       officialErrorCode = ErrorCode.NETWORK_ERROR;
     }
   }
-  if (track.source === "kugou" && !options.skipOfficialOnline) {
+  if (track.source === "kugou") {
     try {
       const resolved = await resolveKugouUrl(track, songLevel);
       if (resolved.available) {
@@ -275,15 +266,7 @@ export const resolveOnlineUrl = async (
       officialErrorCode = ErrorCode.NETWORK_ERROR;
     }
   }
-  pluginResolved ??= await resolveByPlugin(
-    host,
-    track,
-    songLevel,
-    options.skipPluginIds ?? [],
-    options.signal,
-  );
-  if (pluginResolved.ok) return pluginResolved;
-  if (trial && settings.allowTrialPlay) {
+  if (trial && host.getSettings().allowTrialPlay) {
     return {
       ok: true,
       url: trial.url,
@@ -293,18 +276,17 @@ export const resolveOnlineUrl = async (
     };
   }
   if (trial) return { ok: false, errorCode: ErrorCode.NETEASE_TRIAL_DISABLED };
-  if (officialErrorCode) return { ok: false, errorCode: officialErrorCode };
-  return pluginResolved;
+  return { ok: false, errorCode: officialErrorCode ?? ErrorCode.URL_RESOLVE_FAILED };
 };
 
 /**
- * 插件优先时前台达标即用、后台比较全部候选，共用真实音质探测与降级复用
+ * 并发解析原平台与跨平台插件音源，共用一次音质比较和前台无损等待计时
  * @param host - 账号、插件列表与设置
- * @param track - 待解析曲目
+ * @param track - 原始曲目，跨平台只替换取址信息
  * @param quality - 请求音质
- * @param probe - 平台提供的真实音质探测
- * @param options - 前后台等待策略、跳过的失败来源及取消信号
- * @returns 选中的地址和已验证音质，或解析失败原因
+ * @param probe - 实际音质与音频标签探测
+ * @param options - 等待策略、失败来源及取消信号
+ * @returns 选中的音源及实际音质，全部失败时保留原平台的试听或错误
  */
 export const resolvePlaybackOnline = async (
   host: OnlineSourceHost,
@@ -313,85 +295,112 @@ export const resolvePlaybackOnline = async (
   probe: (url: string) => Promise<IpcResponse<AudioSourceProbe>>,
   options: OnlineSourceOptions = {},
 ): Promise<OnlineResolveResult> => {
+  const cancelled = { ok: false, errorCode: ErrorCode.URL_RESOLVE_FAILED } as const;
+  if (options.signal?.aborted) return cancelled;
   const settings = host.getSettings();
-  if (track.source === "plugin" || !settings.preferPluginSource) {
-    const skipped = new Set(options.skipPluginIds);
-    while (!options.signal?.aborted) {
-      const result = await resolveOnlineUrl(host, track, quality, {
-        ...options,
-        skipPluginIds: [...skipped],
-      });
-      if (
-        !result.ok ||
-        result.provider !== "plugin" ||
-        (!settings.verifySourceArtist && !settings.verifySourceDuration)
-      )
-        return result;
-      const info = await probe(result.url).catch(() => null);
-      if (options.signal?.aborted) break;
-      if (
-        info?.success &&
-        info.data &&
-        matchesAudioSource(
-          track,
-          info.data,
-          settings.verifySourceArtist,
-          settings.verifySourceDuration,
-        )
-      )
-        return { ...result, verifiedQuality: info.data };
-      if (!result.pluginId || skipped.has(result.pluginId)) break;
-      skipped.add(result.pluginId);
+  const plugins = host
+    .getPlugins()
+    .orderedList.filter((plugin) => !options.skipPluginIds?.includes(plugin.manifest.id));
+  const original = getSourcePlugins(track, plugins);
+  const pending = new AbortController();
+  const signal = options.signal
+    ? AbortSignal.any([options.signal, pending.signal])
+    : pending.signal;
+  const cross =
+    settings.crossPlatformSource && isOnlinePlatform(track.source)
+      ? getCrossPlatformCandidates(track, track.source, plugins, host.searchPlugin, signal)
+      : undefined;
+  let fallback: OnlineResolveResult | undefined;
+  try {
+    if (
+      !settings.preferPluginSource &&
+      isOnlinePlatform(track.source) &&
+      !options.skipOfficialOnline
+    ) {
+      const official = await resolveOfficialUrl(host, track, quality);
+      if (signal.aborted) return cancelled;
+      if (official.ok && !official.isTrial) return official;
+      fallback = official;
     }
-    return { ok: false, errorCode: ErrorCode.URL_RESOLVE_FAILED };
-  }
-  const plugins = getSourcePlugins(track, host.getPlugins().orderedList).filter(
-    (plugin) => !options.skipPluginIds?.includes(plugin.manifest.id),
-  );
-  const pluginIds = plugins.map((plugin) => plugin.manifest.id);
-  const source = isOnlinePlatform(track.source)
-    ? PLATFORM_TO_PLUGIN_SOURCE[track.source]
-    : undefined;
-  const pluginQualities = new Map(
-    plugins.map((plugin) => [
-      plugin.manifest.id,
-      plugin.status.state === "ready" && source
-        ? plugin.status.sources[source]?.qualities
-        : undefined,
-    ]),
-  );
-  let errorCode = ErrorCode.URL_RESOLVE_FAILED;
-  let trial: OnlineResolveResult | undefined;
-  const selected = await selectAudioSource(
-    quality,
-    async (attempt) => {
-      const result = await resolveOnlineUrl(host, track, attempt.quality, {
-        ...attempt,
-        skipPluginIds: [...attempt.skipPluginIds, ...(options.skipPluginIds ?? [])],
-        skipOfficialOnline: attempt.skipOfficialOnline || options.skipOfficialOnline,
-      });
-      if (result.ok) {
-        if (!result.isTrial) return result;
-        trial ??= result;
-        return null;
+
+    // 独立插件曲目及仅用原平台的内置优先模式沿用单档解析
+    if (track.source === "plugin" || (!settings.preferPluginSource && !cross?.size)) {
+      const skipped = new Set(options.skipPluginIds);
+      while (!signal.aborted) {
+        const result = await resolveByPlugin(host, track, quality, [...skipped], signal);
+        if (!result.ok) return fallback ?? result;
+        if (!settings.verifySourceArtist && !settings.verifySourceDuration) return result;
+        const info = await probe(result.url).catch(() => null);
+        if (signal.aborted) return cancelled;
+        if (
+          info?.success &&
+          info.data &&
+          matchesAudioSource(
+            track,
+            info.data,
+            settings.verifySourceArtist,
+            settings.verifySourceDuration,
+          )
+        )
+          return { ...result, verifiedQuality: info.data };
+        if (!result.pluginId || skipped.has(result.pluginId)) break;
+        skipped.add(result.pluginId);
       }
-      errorCode = result.errorCode;
-      return null;
-    },
-    {
-      pluginIds,
-      pluginQualities,
-      waitForAll: options.waitForAll,
-      probe,
-      track,
-      signal: options.signal,
-      verifyArtist: settings.verifySourceArtist,
-      verifyDuration: settings.verifySourceDuration,
-    },
-  );
-  return selected
-    ? { ...selected.source, verifiedQuality: selected.quality }
-    : options.signal?.aborted
-      ? { ok: false, errorCode: ErrorCode.URL_RESOLVE_FAILED }
-      : (trial ?? { ok: false, errorCode });
+      return cancelled;
+    }
+
+    const source = isOnlinePlatform(track.source)
+      ? PLATFORM_TO_PLUGIN_SOURCE[track.source]
+      : undefined;
+    const pluginQualities = new Map(
+      original.map((plugin) => [
+        plugin.manifest.id,
+        plugin.status.state === "ready" && source
+          ? plugin.status.sources[source]?.qualities
+          : undefined,
+      ]),
+    );
+    for (const [id, candidate] of cross ?? []) pluginQualities.set(id, candidate.qualities);
+    const selected = await selectAudioSource(
+      quality,
+      async (attempt) => {
+        if (attempt.candidateId === undefined) {
+          if (!settings.preferPluginSource || options.skipOfficialOnline) return null;
+          const official = await resolveOfficialUrl(host, track, attempt.quality);
+          if (official.ok && !official.isTrial) return official;
+          if (!fallback?.ok) fallback = official;
+          return null;
+        }
+        const candidate = cross?.get(attempt.candidateId);
+        const target = candidate ? await candidate.match : track;
+        if (!target || signal.aborted) return null;
+        const pluginId = candidate?.pluginId ?? attempt.candidateId;
+        const result = await resolveByPlugin(host, target, attempt.quality, [], signal, pluginId);
+        return result.ok ? result : null;
+      },
+      {
+        pluginIds: [...pluginQualities.keys()],
+        pluginQualities,
+        waitForAll: options.waitForAll,
+        foregroundSignal: options.foregroundSignal,
+        probe,
+        track,
+        signal,
+        verifyArtist: settings.verifySourceArtist,
+        verifyDuration: settings.verifySourceDuration,
+      },
+    );
+    if (signal.aborted) return cancelled;
+    if (selected) return { ...selected.source, verifiedQuality: selected.quality };
+    return (
+      fallback ?? {
+        ok: false,
+        errorCode: pluginQualities.size
+          ? ErrorCode.URL_RESOLVE_FAILED
+          : ErrorCode.NO_PLUGIN_AVAILABLE,
+      }
+    );
+  } finally {
+    pending.abort();
+  }
 };

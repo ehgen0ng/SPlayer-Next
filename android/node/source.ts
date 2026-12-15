@@ -9,6 +9,7 @@ import { isExplicitNeteaseAuthFailure } from "@/apis/neteaseAuth";
 import { clearNeteaseCookies, getNeteaseCookies } from "@main/apis/netease";
 import { pluginRegistry } from "@main/plugins/registry";
 import { resolveUrl } from "@main/plugins/router";
+import { searchPluginTracks } from "@main/plugins/search";
 import { store } from "@main/store";
 import {
   addMusicSourceSuccess,
@@ -19,13 +20,16 @@ import { invokeNative, nativeEvents } from "./bridge";
 import { broadcast } from "@main/utils/broadcast";
 
 /** 当前播放与下一首各保留一个请求，取消时只终止对应的选源 */
-const selections = new Map<string, AbortController>();
+const selections = new Map<string, { abort: AbortController; foreground?: AbortController }>();
+nativeEvents.on("android:promoteSource", (id: string) => {
+  selections.get(id)?.foreground?.abort();
+});
 nativeEvents.on("android:cancelSource", (id: string) => {
-  selections.get(id)?.abort();
+  selections.get(id)?.abort.abort();
   selections.delete(id);
 });
 nativeEvents.on("android:serviceStopped", () => {
-  for (const abort of selections.values()) abort.abort();
+  for (const { abort } of selections.values()) abort.abort();
   selections.clear();
 });
 
@@ -35,7 +39,7 @@ nativeEvents.on("android:serviceStopped", () => {
  * @param quality - 请求音质
  * @param preferences - 原生持久化的前台选源偏好
  * @param requestId - 原生加载请求标识，用于取消迟到结果
- * @param waitForAll - 后台预缓存是否等待全部候选择优
+ * @param waitForAll - 后台择优，在原生切歌接管后改为前台等待策略
  * @returns 可播放地址及实际提供方，后台预载时也可返回已确认的不可播放原因
  */
 export const resolvePlaybackSource = async (
@@ -50,11 +54,12 @@ export const resolvePlaybackSource = async (
   }
   if (selections.size >= 2) {
     const oldest = selections.keys().next().value!;
-    selections.get(oldest)!.abort();
+    selections.get(oldest)!.abort.abort();
     selections.delete(oldest);
   }
   const abort = new AbortController();
-  selections.set(requestId, abort);
+  const foreground = waitForAll ? new AbortController() : undefined;
+  selections.set(requestId, { abort, foreground });
   const host: OnlineSourceHost = {
     getSettings: () => preferences,
     getPlugins: () => {
@@ -62,6 +67,7 @@ export const resolvePlaybackSource = async (
       return { list, orderedList: orderPlugins(list, store.get("plugins.priority.musicUrl")) };
     },
     resolvePlugin: resolveUrl,
+    searchPlugin: searchPluginTracks,
     getNeteaseSession: () => ({
       authenticated: Boolean(getNeteaseCookies().MUSIC_U),
       validate: async () => {
@@ -90,11 +96,12 @@ export const resolvePlaybackSource = async (
       track,
       quality,
       (url) => invokeNative<IpcResponse<AudioSourceProbe>>("player:probeSource", url),
-      { signal: abort.signal, waitForAll },
+      { signal: abort.signal, waitForAll, foregroundSignal: foreground?.signal },
     );
     if (abort.signal.aborted) throw new Error("音源解析已取消");
     if (!result.ok) {
-      if (waitForAll && isPreloadUnavailable(result.errorCode)) return result;
+      if (foreground && !foreground.signal.aborted && isPreloadUnavailable(result.errorCode))
+        return result;
       throw new Error(result.errorCode);
     }
     return {
@@ -102,7 +109,7 @@ export const resolvePlaybackSource = async (
       cacheQuality: result.verifiedQuality ? getQualityLevel(result.verifiedQuality) : quality,
     };
   } finally {
-    if (selections.get(requestId) === abort) selections.delete(requestId);
+    if (selections.get(requestId)?.abort === abort) selections.delete(requestId);
   }
 };
 

@@ -62,15 +62,18 @@ const createButtonStub = (value: boolean | string) =>
   });
 
 describe("切换播放音源", () => {
-  it.each(["preferPluginSource", "songLevel"])("修改 %s 后重新解析当前歌曲", async (key) => {
-    mocks.reload.mockClear();
-    mocks.reload.mockResolvedValue(true);
-    const setting = playerCategory
-      .sections!.flatMap((section) => section.items)
-      .find((item) => item.key === key)!;
-    await setting.action?.(key === "songLevel" ? "lossless" : true);
-    expect(mocks.reload).toHaveBeenCalledOnce();
-  });
+  it.each(["preferPluginSource", "crossPlatformSource", "songLevel"])(
+    "修改 %s 后重新解析当前歌曲",
+    async (key) => {
+      mocks.reload.mockClear();
+      mocks.reload.mockResolvedValue(true);
+      const setting = playerCategory
+        .sections!.flatMap((section) => section.items)
+        .find((item) => item.key === key)!;
+      await setting.action?.(key === "songLevel" ? "lossless" : true);
+      expect(mocks.reload).toHaveBeenCalledOnce();
+    },
+  );
 });
 
 describe("开启预载的缓存确认", () => {

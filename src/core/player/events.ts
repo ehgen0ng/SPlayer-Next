@@ -42,8 +42,8 @@ import {
 let endingGeneration: number | null | undefined;
 
 /**
- * 按当前播放模式结算曲尾，允许新曲在上一轮交接返回前结束
- * @param generation - 原生曲尾所属代次
+ * 按当前播放模式结算曲尾，在同一次处理中停止当前曲并交接预载
+ * @param generation - 原生曲尾所属代次，CUE 展示时间轴结束时不传
  */
 const finishCurrentTrack = async (generation?: number): Promise<void> => {
   const status = useStatusStore();
@@ -56,6 +56,7 @@ const finishCurrentTrack = async (generation?: number): Promise<void> => {
   const round = generation ?? null;
   endingGeneration = round;
   try {
+    if (generation !== undefined) status.state = "stopped";
     const stopByTimer = autoClose.onTrackEnded();
     // FM 模式跳过
     const repeatOne = status.repeatMode === "one" && !status.fmMode;
@@ -92,7 +93,8 @@ export const handleEvent = async (event: PlayerEvent): Promise<void> => {
       ) {
         invalidatePlaybackOperation();
       }
-      status.state = event.data.state;
+      // 终态由紧随其后的 ended 或 sourceError 处理，提前写入 stopped 会让预载监听器清空下一曲
+      if (!event.terminal) status.state = event.data.state;
       // seek 期间不从 status 事件更新 position，避免回跳；position 更新统一由 position 事件负责
       if (!isSeeking()) {
         status.position = playback.setCurrentTime(event.data.position);

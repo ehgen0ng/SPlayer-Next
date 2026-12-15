@@ -30,6 +30,7 @@ import * as cacheScheduler from "@/services/cacheScheduler";
 import { getDeviceVolume, setDeviceVolume } from "@/services/deviceVolume";
 import { resolveTrackSource, type ResolvedTrackSource } from "@/services/audioSource";
 import {
+  type NextTrackPreloadResult,
   consumePreloadedTrack,
   disposeNextTrackPreload,
   invalidateNextTrackPreload,
@@ -366,12 +367,13 @@ const canRefreshUrl = (track: Track, failure: { error?: string; httpStatus?: num
 /**
  * 在当前播放请求内依次尝试可用的歌曲来源
  * @param track - 待播放的歌曲
- * @param options - 本次加载的上下文、起点和已尝试来源
+ * @param options - 本次加载的上下文、在途选源、起点和已尝试来源
  * @returns 加载结果或被新操作取代的状态
  */
 const loadTrackSourceWithFallback = async (
   track: Track,
   options: LoadRuntimeOptions & {
+    selection?: NextTrackPreloadResult["selection"];
     failedProvider?: ResolvedTrackSource["provider"];
     refreshing?: boolean;
   } = {},
@@ -383,7 +385,7 @@ const loadTrackSourceWithFallback = async (
     skipOfficialOnline: false,
     skippedPluginIds: new Set(),
   };
-  const abort = new AbortController();
+  const abort = options.selection?.abort ?? new AbortController();
   sourceSelectionAbort = abort;
   const settings = useSettingsStore();
   const requested = settings.player.songLevel;
@@ -394,6 +396,13 @@ const loadTrackSourceWithFallback = async (
   let startPosition = options.startPosition;
   let lastFailure: LoadSourceResult | undefined;
   try {
+    if (options.selection) {
+      useStatusStore().trackLoading = true;
+      const { source, error } = await options.selection.result;
+      if (token !== trackToken || abort.signal.aborted) return { status: "cancelled" };
+      if (!source) return { status: "unresolved", error };
+      if (source.refreshAt == null || source.refreshAt > Date.now()) initial = source;
+    }
     while (true) {
       useStatusStore().trackLoading = true;
       let resolutionError: string | undefined;
@@ -533,6 +542,7 @@ const loadTrack = async (
       ...options,
       context,
       resolved: options.resolved ?? preloaded?.source ?? undefined,
+      selection: preloaded?.selection,
       preparedId: preloaded?.preparedId,
       cacheLeaseId: preloaded?.cacheLeaseId,
     });

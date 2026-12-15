@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { flushPromises } from "@vue/test-utils";
+import { reactive } from "vue";
 import type { PlayerState, Track } from "@shared/types/player";
 import { ErrorCode } from "@shared/types/errors";
 
@@ -177,18 +179,30 @@ afterEach(() => {
 });
 
 /**
- * 模拟原生停止通知晚于 IPC 响应到达
+ * 模拟原生播放器发出的状态通知
  * @param state - 原生播放器状态
+ * @param terminal - 是否紧接着发送曲终或音源故障事件
  */
-const sendStatus = async (state: PlayerState): Promise<void> => {
+const sendStatus = async (state: PlayerState, terminal = false): Promise<void> => {
   const { handleEvent } = await import("./events");
   await handleEvent({
     type: "status",
+    terminal,
     data: { state, position: 0, duration: 0, volume: 1, speed: 1, isFinished: false },
   });
 };
 
 describe("单曲失败自动跳曲", () => {
+  it("终态通知后用户暂停，迟到的曲终不能覆盖暂停状态或切歌", async () => {
+    const { handleEvent } = await import("./events");
+    const { pause } = await import("./index");
+    await sendStatus("stopped", true);
+    await pause();
+    await handleEvent({ type: "ended", generation: 1 });
+    expect(mocks.status.state).toBe("paused");
+    expect(mocks.load).not.toHaveBeenCalled();
+  });
+
   it("自然单曲重播明确通知主进程开启新轮次，睡眠定时停止时不重播", async () => {
     mocks.media.track = mocks.tracks[0]!;
     mocks.status.repeatMode = "one";
@@ -459,6 +473,7 @@ describe("单曲失败自动跳曲", () => {
     const { handleEvent } = await import("./events");
     await nextTrack();
     for (let generation = 1; generation <= 3; generation++) {
+      await sendStatus("stopped", true);
       await handleEvent({
         type: "sourceError",
         data: { error: ErrorCode.FILE_DECODE_ERROR, position: 0, generation },
@@ -494,5 +509,91 @@ describe("单曲失败自动跳曲", () => {
     expect(mocks.load).toHaveBeenCalledTimes(5);
     expect(mocks.toast).toHaveBeenLastCalledWith("errors.MAX_CONSECUTIVE_FAILURES");
     expect(mocks.status.state).toBe("stopped");
+  });
+});
+
+describe("曲终与下一曲预载交接", () => {
+  const cancel = vi.fn();
+  const prepare = vi.fn();
+
+  beforeEach(() => {
+    vi.useRealTimers();
+    vi.doUnmock("@/services/nextTrackPreloader");
+    vi.doMock("@/services/lyric/preload", () => ({
+      preloadLyricForTrack: vi.fn(),
+      invalidatePreloadedLyric: vi.fn(),
+    }));
+    vi.doMock("@/stores/settings", () => ({
+      useSettingsStore: () => ({
+        player: { preloadNextTrack: true, songLevel: "hi-res", transitionMode: "none" },
+        preset: { skipKeywordsSongs: false, skipTrackKeywords: [] },
+        system: {
+          cache: { songCache: { enabled: true, cacheStreaming: true } },
+          lyric: {},
+          localLyric: { repoDirs: [] },
+        },
+        lyric: { lyricSourceOrder: [], lyricFormatOrder: [] },
+      }),
+    }));
+    vi.doMock("@/stores/streaming", () => ({ useStreamingStore: () => ({}) }));
+    vi.doMock("@/stores/plugins", () => ({ usePluginsStore: () => ({ orderedList: [] }) }));
+    mocks.status = reactive(mocks.status);
+    mocks.media.track = mocks.tracks[0]!;
+    cancel.mockResolvedValue(undefined);
+    prepare.mockResolvedValue({ ready: true });
+    Object.assign(window.api.player, { prepareNext: prepare, cancelPrepared: cancel });
+  });
+
+  afterEach(async () => {
+    (await import("@/services/nextTrackPreloader")).disposeNextTrackPreload();
+  });
+
+  it.each([1, 2])("自然结束保留预载位置 %s 和渐进缓存，不再取址", async (index) => {
+    mocks.queue.value[index] = { ...mocks.tracks[index]!, source: "qqmusic", path: undefined };
+    if (index === 2) {
+      mocks.resolve.mockImplementationOnce(async (_, options) => {
+        options.onError(ErrorCode.FILE_NOT_FOUND);
+        return null;
+      });
+    }
+    mocks.resolve.mockResolvedValueOnce({
+      provider: "plugin",
+      source: "https://music.example/next",
+      fromCache: false,
+      cacheRequest: async () => "cache-stream://next",
+    });
+    const preloader = await import("@/services/nextTrackPreloader");
+    const { handleEvent } = await import("./events");
+    preloader.installNextTrackPreloadWatchers();
+    preloader.scheduleNextTrackPreload();
+    await flushPromises();
+    const id = preloader.peekPreparedTrack(mocks.queue.value[index]!)?.preparedId;
+    expect(id).toBeTruthy();
+    mocks.resolve.mockClear();
+    await sendStatus("stopped", true);
+    await flushPromises();
+    await handleEvent({ type: "ended", generation: 1 });
+    expect(cancel).not.toHaveBeenCalledWith(id);
+    expect(mocks.status.playIndex).toBe(index);
+    expect(mocks.load).toHaveBeenCalledExactlyOnceWith(
+      "cache-stream://next",
+      expect.objectContaining({ preparedId: id, cacheLeaseId: id }),
+    );
+    expect(mocks.resolve.mock.calls.map(([track]) => track.id)).not.toContain(
+      mocks.tracks[index]!.id,
+    );
+  });
+
+  it("非曲终的停止通知仍释放已就绪的预载", async () => {
+    const preloader = await import("@/services/nextTrackPreloader");
+    preloader.installNextTrackPreloadWatchers();
+    preloader.scheduleNextTrackPreload();
+    await flushPromises();
+    const id = preloader.peekPreparedTrack(mocks.tracks[1]!)?.preparedId;
+    expect(id).toBeTruthy();
+    await sendStatus("stopped");
+    await flushPromises();
+    expect(cancel).toHaveBeenCalledWith(id);
+    expect(preloader.consumePreloadedTrack(mocks.tracks[1]!)).toBeNull();
   });
 });
