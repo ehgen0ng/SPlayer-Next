@@ -1,20 +1,3 @@
-import { ErrorCode } from "../types/errors";
-
-/**
- * 只有已确认的曲目限制才能提前跳过，临时取址或缓存失败留到正式播放时重试
- * @param error - 后台选源返回的错误码
- * @returns 本轮是否可直接顺延到下一首
- */
-export function isPreloadUnavailable(error: string): boolean {
-  return (
-    error === ErrorCode.FILE_NOT_FOUND ||
-    error === ErrorCode.NO_PLUGIN_AVAILABLE ||
-    error === ErrorCode.NETEASE_VIP_REQUIRED ||
-    error === ErrorCode.NETEASE_TRIAL_DISABLED ||
-    error === ErrorCode.NETEASE_UNAVAILABLE
-  );
-}
-
 /** 当前候选与播放队列提供的后继位置，-1 表示队尾 */
 export interface PreloadCandidate {
   index: number;

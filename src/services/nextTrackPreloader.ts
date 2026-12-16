@@ -7,7 +7,7 @@ import type { ResolvedTrackSource } from "@/services/audioSource";
 import { resolveTrackSource } from "@/services/audioSource";
 import { getQualityLevel } from "@/utils/quality";
 import { isPlatform } from "@shared/types/platform";
-import { isPreloadUnavailable, preloadQueue } from "@shared/utils/playbackQueue";
+import { preloadQueue } from "@shared/utils/playbackQueue";
 import { getNextTrackCandidate } from "@/core/player/candidate";
 import { invalidatePreloadedLyric, preloadLyricForTrack } from "@/services/lyric/preload";
 import { useStatusStore } from "@/stores/status";
@@ -296,7 +296,7 @@ export const finishPreparedTransition = (id: string, rejected?: NextTrackPreload
 };
 
 /**
- * 调度下一首预载任务
+ * 沿队列预载，当前候选失败时同步顺延正式切歌位置
  */
 export const scheduleNextTrackPreload = (): void => {
   if (transitionPreparedId) return;
@@ -379,6 +379,17 @@ export const scheduleNextTrackPreload = (): void => {
       const abort = new AbortController();
       preloadAbort = abort;
       nativePreloadId = id;
+      /**
+       * 本轮预载失败后换下一首，已取消或已交给前台的请求不影响队列
+       * @returns 后备曲目的后继位置，任务已作废时返回空
+       */
+      const advanceAfterFailure = (): number | null => {
+        if (round !== active || token !== currentToken) return null;
+        clearPreloadAttempt();
+        active.failed = true;
+        active.index = fallback;
+        return fallback < 0 ? -1 : (getNextTrackCandidate(context, fallback)?.index ?? -1);
+      };
       try {
         if (candidateTrack.cover) {
           void preloadCover(candidateTrack.cover);
@@ -408,13 +419,7 @@ export const scheduleNextTrackPreload = (): void => {
         if (token !== currentToken) return null;
         selecting = null;
         let source = resolved.source;
-        if (!source) {
-          clearPreloadAttempt();
-          if (!resolved.error || !isPreloadUnavailable(resolved.error)) return null;
-          active.failed = true;
-          active.index = fallback;
-          return fallback < 0 ? -1 : (getNextTrackCandidate(context, fallback)?.index ?? -1);
-        }
+        if (!source) return advanceAfterFailure();
 
         cachedResult = { trackId: candidateTrack.id, source, contextKey };
         if (source.cacheRequest) {
@@ -460,8 +465,7 @@ export const scheduleNextTrackPreload = (): void => {
           autoMixStartMs = result.autoMixStartMs;
         }
         if (!preparedId && source.source.startsWith("cache-stream://")) {
-          clearPreloadAttempt();
-          return null;
+          return advanceAfterFailure();
         }
         if (!preparedId) {
           await window.api.player.cancelPrepared(id);
@@ -484,8 +488,7 @@ export const scheduleNextTrackPreload = (): void => {
           title: candidateTrack.title,
           error: err,
         });
-        clearPreloadAttempt();
-        return null;
+        return advanceAfterFailure();
       }
     },
   ).finally(() => {

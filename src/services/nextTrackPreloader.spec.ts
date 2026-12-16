@@ -487,35 +487,74 @@ describe("下一曲真实预载", () => {
     "URL_RESOLVE_FAILED",
     "MEDIA_URL_EXPIRED",
     undefined,
-  ])("两首歌的队列预载遇到 %s，曲尾仍按原顺序尝试下一首", async (error) => {
-    mocks.resolve.mockImplementationOnce(async (_, options) => {
-      if (error) options.onError?.(error);
-      return null;
-    });
+  ])("B 预载返回 %s 后准备 C，重复调度不再取址 B", async (error) => {
+    const third = { id: "third", source: "local" } as Track;
+    mocks.queue.push(third);
+    mocks.resolve
+      .mockImplementationOnce(async (_, options) => {
+        if (error) options.onError?.(error);
+        return null;
+      })
+      .mockResolvedValueOnce({ source: "third.flac", provider: "local", fromCache: false });
     const preloader = await import("./nextTrackPreloader");
     preloader.scheduleNextTrackPreload();
     await flushPromises();
-    expect(preloader.getPreloadPlaybackIndex()).toBeUndefined();
-    expect(preloader.consumePreloadedTrack(mocks.candidate.track as Track)).toBeNull();
-    expect(mocks.resolve).toHaveBeenCalledOnce();
+    preloader.scheduleNextTrackPreload();
+    await flushPromises();
+    expect(mocks.resolve.mock.calls.map(([track]) => track.id)).toEqual(["next", "third"]);
+    expect(preloader.getPreloadPlaybackIndex()).toBe(2);
+    expect(preloader.consumePreloadedTrack(third)?.preparedId).toBeTruthy();
   });
 
-  it("下一首已确认不可用，再下一首缓存中断时仍可正式加载再下一首", async () => {
+  it("连续遇到不可播放和渐进缓存中断后直接预载第四首", async () => {
     const third = { id: "third", source: "netease" } as Track;
-    mocks.queue.push(third);
-    mocks.resolve.mockImplementationOnce(unavailableTrack).mockResolvedValueOnce({
-      source: "https://music/third",
-      provider: "official",
-      fromCache: false,
-      cacheRequest: async () => "cache-stream://third",
-    });
+    const fourth = { id: "fourth", source: "local" } as Track;
+    mocks.queue.push(third, fourth);
+    mocks.resolve
+      .mockImplementationOnce(unavailableTrack)
+      .mockResolvedValueOnce({
+        source: "https://music/third",
+        provider: "official",
+        fromCache: false,
+        cacheRequest: async () => "cache-stream://third",
+      })
+      .mockResolvedValueOnce({ source: "fourth.flac", provider: "local", fromCache: false });
     mocks.prepare.mockResolvedValueOnce({ ready: false });
     const preloader = await import("./nextTrackPreloader");
     preloader.scheduleNextTrackPreload();
     await flushPromises();
-    expect(preloader.getPreloadPlaybackIndex()).toBe(2);
-    expect(preloader.consumePreloadedTrack(third)).toBeNull();
+    expect(preloader.getPreloadPlaybackIndex()).toBe(3);
+    expect(preloader.consumePreloadedTrack(fourth)?.preparedId).toBeTruthy();
     expect(mocks.cancel).toHaveBeenCalledTimes(2);
+  });
+
+  it("所有候选都取址失败时只遍历一轮，不回到当前曲或重新取址", async () => {
+    mocks.queue.push({ id: "third", source: "qqmusic" } as Track);
+    mocks.resolve.mockRejectedValue(new Error("NETWORK_TIMEOUT"));
+    const preloader = await import("./nextTrackPreloader");
+    preloader.scheduleNextTrackPreload();
+    await flushPromises();
+    preloader.scheduleNextTrackPreload();
+    await flushPromises();
+    expect(mocks.resolve.mock.calls.map(([track]) => track.id)).toEqual(["next", "third"]);
+    expect(preloader.getPreloadPlaybackIndex()).toBe(-1);
+  });
+
+  it("首个候选失败，切歌可直接接管仍在选源的后继", async () => {
+    const third = { id: "third", source: "qqmusic" } as Track;
+    mocks.queue.push(third);
+    const pending = Promise.withResolvers<unknown>();
+    mocks.resolve.mockResolvedValueOnce(null).mockReturnValueOnce(pending.promise);
+    const preloader = await import("./nextTrackPreloader");
+    preloader.scheduleNextTrackPreload();
+    await flushPromises();
+    expect(preloader.getPreloadPlaybackIndex()).toBe(2);
+    const result = preloader.consumePreloadedTrack(third);
+    expect(mocks.resolve.mock.calls[1]![1].foregroundSignal.aborted).toBe(true);
+    const source = { source: "https://music/third", provider: "plugin", fromCache: false };
+    pending.resolve(source);
+    await expect(result?.selection?.result).resolves.toMatchObject({ source });
+    expect(mocks.resolve).toHaveBeenCalledTimes(2);
   });
 
   it("本轮全部失败后停止，显式作废后允许重新尝试", async () => {

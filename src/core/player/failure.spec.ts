@@ -584,6 +584,47 @@ describe("曲终与下一曲预载交接", () => {
     );
   });
 
+  it.each(["曲终", "下一首", "手动点播"])(
+    "B 没有完整音源，%s 时正确使用预载或重新取址",
+    async (action) => {
+      const second = { ...mocks.tracks[1]!, source: "qqmusic" as const, path: undefined };
+      mocks.queue.value[1] = second;
+      mocks.resolve.mockImplementationOnce(async (_, options) => {
+        options.onError(ErrorCode.URL_RESOLVE_FAILED);
+        return null;
+      });
+      const preloader = await import("@/services/nextTrackPreloader");
+      const player = await import("./index");
+      preloader.installNextTrackPreloadWatchers();
+      preloader.scheduleNextTrackPreload();
+      await flushPromises();
+      const prepared = preloader.peekPreparedTrack(mocks.tracks[2]!);
+      expect(prepared?.preparedId).toBeTruthy();
+      expect(mocks.resolve.mock.calls.map(([track]) => track.id)).toEqual(["second", "third"]);
+      mocks.resolve.mockClear();
+      if (action !== "手动点播") {
+        if (action === "曲终")
+          await (await import("./events")).handleEvent({ type: "ended", generation: 1 });
+        else await player.nextTrack();
+        expect(mocks.status.playIndex).toBe(2);
+        expect(mocks.load).toHaveBeenCalledExactlyOnceWith(
+          mocks.tracks[2]!.path,
+          expect.objectContaining({ preparedId: prepared!.preparedId }),
+        );
+        expect(mocks.resolve.mock.calls.map(([track]) => track.id)).not.toContain("second");
+      }
+      mocks.resolve.mockResolvedValueOnce({
+        source: "https://music/second",
+        provider: "plugin",
+        fromCache: false,
+      });
+      await player.playAtIndex(1);
+      expect(mocks.status.playIndex).toBe(1);
+      expect(mocks.resolve.mock.calls.filter(([track]) => track.id === second.id)).toHaveLength(1);
+      expect(mocks.load).toHaveBeenLastCalledWith("https://music/second", expect.anything());
+    },
+  );
+
   it("非曲终的停止通知仍释放已就绪的预载", async () => {
     const preloader = await import("@/services/nextTrackPreloader");
     preloader.installNextTrackPreloadWatchers();

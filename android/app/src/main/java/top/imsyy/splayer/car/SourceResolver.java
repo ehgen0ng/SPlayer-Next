@@ -7,7 +7,6 @@ import androidx.media3.datasource.ResolvingDataSource;
 import androidx.media3.datasource.cache.Cache;
 import androidx.media3.datasource.cache.ContentMetadata;
 import com.getcapacitor.JSObject;
-import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -214,7 +213,7 @@ final class SourceResolver implements ResolvingDataSource.Resolver {
                 result = (JSONObject) request.result.get(60, TimeUnit.SECONDS);
             }
             if (!tracks.containsKey(key)) throw new IOException("曲目已移出播放队列");
-            if (!result.getBoolean("ok")) throw new FileNotFoundException(result.getString("errorCode"));
+            if (!result.getBoolean("ok")) throw new IOException(result.getString("errorCode"));
             // 试听使用独立缓存身份，每次播放仍先经过选源与试听权限检查
             String actualKey = cacheKey(track, result.getString("cacheQuality"))
                 + (result.optBoolean("isTrial") ? ":trial" : "");

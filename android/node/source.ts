@@ -1,7 +1,6 @@
 import type { AudioSourceProbe, IpcResponse, Track } from "@shared/types/player";
 import type { AudioSourcePreferences } from "@shared/types/audioSource";
 import { getQualityLevel, type QualityLevel } from "@/utils/quality";
-import { isPreloadUnavailable } from "@shared/utils/playbackQueue";
 import { resolvePlaybackOnline, type OnlineSourceHost } from "@/services/onlineSource";
 import { fetchLoginStatus } from "@/apis/login/netease";
 import { NeteaseApiError } from "@/apis/netease";
@@ -40,7 +39,7 @@ nativeEvents.on("android:serviceStopped", () => {
  * @param preferences - 原生持久化的前台选源偏好
  * @param requestId - 原生加载请求标识，用于取消迟到结果
  * @param waitForAll - 后台择优，在原生切歌接管后改为前台等待策略
- * @returns 可播放地址及实际提供方，后台预载时也可返回已确认的不可播放原因
+ * @returns 可播放地址及实际提供方，后台选源失败时将本轮失败原因交给原生队列
  */
 export const resolvePlaybackSource = async (
   track: Track,
@@ -100,8 +99,7 @@ export const resolvePlaybackSource = async (
     );
     if (abort.signal.aborted) throw new Error("音源解析已取消");
     if (!result.ok) {
-      if (foreground && !foreground.signal.aborted && isPreloadUnavailable(result.errorCode))
-        return result;
+      if (foreground && !foreground.signal.aborted) return result;
       throw new Error(result.errorCode);
     }
     return {
