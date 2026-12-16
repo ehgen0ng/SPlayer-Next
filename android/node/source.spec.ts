@@ -89,6 +89,71 @@ beforeEach(() => {
 });
 
 describe("车机选源 IPC 入口", () => {
+  it.each([false, true])(
+    "预载为 %s 时，Hi-Res 降到无损使用实际文件键，更低音质仍能在线播放",
+    async (preload) => {
+      mocks.resolve
+        .mockResolvedValueOnce({
+          ...resolved,
+          verifiedQuality: { codec: "flac", bitsPerSample: 16 },
+        })
+        .mockResolvedValueOnce({
+          ...resolved,
+          verifiedQuality: { codec: "mp3", bitRate: 320000 },
+        });
+      const args = [track, "hi-res", preferences, "song", preload];
+      await expect(dispatch("android:resolve", args)).resolves.toMatchObject({
+        ok: true,
+        cacheQuality: "lossless",
+        cacheable: true,
+      });
+      await expect(dispatch("android:resolve", args)).resolves.toMatchObject({
+        ok: true,
+        cacheQuality: "hq",
+        cacheable: false,
+      });
+    },
+  );
+
+  it("已有无损的后台补查只接受真实 Hi-Res 完整版", async () => {
+    const args = [track, "hi-res", preferences, "upgrade", true, true];
+    const verifiedQuality = { codec: "flac", bitsPerSample: 24 };
+    for (const candidate of [
+      resolved,
+      { ...resolved, verifiedQuality: { codec: "flac", bitsPerSample: 16 } },
+      { ...resolved, verifiedQuality, isTrial: true },
+    ]) {
+      mocks.resolve.mockResolvedValueOnce(candidate);
+      await expect(dispatch("android:resolve", args)).resolves.toMatchObject({ ok: false });
+    }
+    mocks.resolve.mockResolvedValueOnce({ ...resolved, verifiedQuality });
+    await expect(dispatch("android:resolve", args)).resolves.toMatchObject({
+      ok: true,
+      cacheQuality: "hi-res",
+      cacheable: true,
+    });
+    expect(mocks.resolve.mock.calls[0][4]).toMatchObject({ waitForAll: true, hiResOnly: true });
+  });
+
+  it("未校验的 Hi-Res 地址在原生缓存前补验，探测失败不阻断播放", async () => {
+    mocks.resolve.mockResolvedValue({ ...resolved, provider: "official" });
+    mocks.prepare
+      .mockResolvedValueOnce({ success: true, data: { codec: "flac", bitsPerSample: 16 } })
+      .mockRejectedValueOnce(new Error("探测失败"));
+    const args = [track, "hi-res", preferences, "cache"];
+    await expect(dispatch("android:resolve", args)).resolves.toMatchObject({
+      ok: true,
+      cacheQuality: "lossless",
+      cacheable: true,
+    });
+    await expect(dispatch("android:resolve", args)).resolves.toMatchObject({
+      ok: true,
+      url: resolved.url,
+      cacheable: false,
+    });
+    expect(mocks.prepare).toHaveBeenCalledWith("player:probeSource", resolved.url);
+  });
+
   it.each(["NETEASE_UNAVAILABLE", "NETWORK_TIMEOUT", "URL_RESOLVE_FAILED", "MEDIA_URL_EXPIRED"])(
     "后台 %s 交给原生队列顺延，正式播放仍独立取址并报告错误",
     async (errorCode) => {

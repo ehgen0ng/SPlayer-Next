@@ -220,6 +220,7 @@ export const consumePreloadedTrack = (track: Track): NextTrackPreloadResult | nu
   const result = cachedResult;
   const pendingId = nativePreloadId;
   if (!result.preparedId && !result.cacheLeaseId && pendingId) {
+    if (result.source?.losslessFallback) preloadAbort?.abort();
     // 音源已选好但文件尚未下完时继续缓存，完成后释放预载租约
     if (result.source?.cacheRequest && preloadCompletion) {
       void preloadCompletion
@@ -422,13 +423,32 @@ export const scheduleNextTrackPreload = (): void => {
         if (!source) return advanceAfterFailure();
 
         cachedResult = { trackId: candidateTrack.id, source, contextKey };
+        const fallback = source.losslessFallback ? source : undefined;
+        if (fallback) {
+          // 补查期间切歌直接消费无损文件，直到更高音质的槽位就绪
+          const upgrade = await resolveTrackSource(candidateTrack, {
+            waitForAll: true,
+            hiResOnly: true,
+            skipDownloaded: true,
+            skipCache: true,
+            silent: true,
+            signal: abort.signal,
+          });
+          if (token !== currentToken) return null;
+          if (upgrade?.cacheRequest) source = upgrade;
+        }
         if (source.cacheRequest) {
-          const cachedPath = await source.cacheRequest(
-            id,
-            abort.signal,
-            source.verifiedQuality ? getQualityLevel(source.verifiedQuality) : undefined,
-            isPlatform(candidateTrack.source),
-          );
+          const cachedPath = await source
+            .cacheRequest(
+              id,
+              abort.signal,
+              source.verifiedQuality ? getQualityLevel(source.verifiedQuality) : undefined,
+              isPlatform(candidateTrack.source),
+            )
+            .catch((error) => {
+              if (!fallback) throw error;
+              return null;
+            });
           if (token !== currentToken) return null;
           if (cachedPath)
             source = {
@@ -439,12 +459,14 @@ export const scheduleNextTrackPreload = (): void => {
               provider: "cache",
               cacheRequest: undefined,
             };
-          cachedResult = {
-            trackId: candidateTrack.id,
-            source,
-            contextKey,
-            cacheLeaseId: source.source.startsWith("cache-stream://") ? id : undefined,
-          };
+          else if (fallback) source = fallback;
+          if (!fallback)
+            cachedResult = {
+              trackId: candidateTrack.id,
+              source,
+              contextKey,
+              cacheLeaseId: source.source.startsWith("cache-stream://") ? id : undefined,
+            };
         }
         let preparedId: string | undefined;
         let autoMixStartMs: number | undefined;
@@ -464,6 +486,7 @@ export const scheduleNextTrackPreload = (): void => {
           if (result.ready) preparedId = id;
           autoMixStartMs = result.autoMixStartMs;
         }
+        if (!preparedId && fallback) source = fallback;
         if (!preparedId && source.source.startsWith("cache-stream://")) {
           return advanceAfterFailure();
         }
@@ -488,6 +511,11 @@ export const scheduleNextTrackPreload = (): void => {
           title: candidateTrack.title,
           error: err,
         });
+        if (cachedResult?.source?.losslessFallback) {
+          await window.api.player.cancelPrepared(id);
+          if (token === currentToken) nativePreloadId = null;
+          return null;
+        }
         return advanceAfterFailure();
       }
     },

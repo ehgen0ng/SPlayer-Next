@@ -19,7 +19,6 @@ import androidx.media3.common.Player;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.datasource.ResolvingDataSource;
-import androidx.media3.datasource.cache.CacheDataSource;
 import androidx.media3.datasource.cache.ContentMetadata;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.DefaultLoadControl;
@@ -123,11 +122,10 @@ public final class PlaybackService extends MediaSessionService {
         cache = new PlaybackCache(this, saved.getLong("cacheLimit", 2L * 1024 * 1024 * 1024));
         resolver = new SourceResolver(cache.cache);
         platform = new NativePlatform(this);
+        DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory()
+            .setUserAgent("SPlayer-Next").setAllowCrossProtocolRedirects(true);
         ResolvingDataSource.Factory data = new ResolvingDataSource.Factory(
-            new CacheDataSource.Factory().setCache(cache.cache)
-                .setUpstreamDataSourceFactory(new DefaultHttpDataSource.Factory().setUserAgent("SPlayer-Next")
-                    .setAllowCrossProtocolRedirects(true))
-                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR), resolver);
+            () -> cache.wrap(http.createDataSource()), resolver);
         DefaultRenderersFactory renderers = new DefaultRenderersFactory(this) {
             /**
              * 在应用自身的 PCM 输出链中旁路取样

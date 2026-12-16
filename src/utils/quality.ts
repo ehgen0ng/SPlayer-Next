@@ -6,6 +6,16 @@ export type QualityLevel = "hi-res" | "lossless" | "hq" | "sq" | "lq";
 /** 从低到高的音质顺序，播放与下载共用 */
 export const QUALITY_ORDER: readonly QualityLevel[] = ["lq", "sq", "hq", "lossless", "hi-res"];
 
+/**
+ * 仅允许 Hi-Res 降至无损时保留降档缓存，达标音源仍按真实档位写入
+ * @param requested - 设置的音质
+ * @param actual - 实际音质
+ * @returns 是否允许缓存当前音源
+ */
+export const canCacheQuality = (requested: QualityLevel, actual: QualityLevel): boolean =>
+  QUALITY_ORDER.indexOf(actual) >= QUALITY_ORDER.indexOf(requested) ||
+  (requested === "hi-res" && actual === "lossless");
+
 /** 无损编解码器 */
 const LOSSLESS_CODECS = new Set(["flac", "alac", "ape", "wav", "aiff", "wavpack", "tta"]);
 

@@ -14,6 +14,9 @@ const mocks = vi.hoisted(() => ({
   warning: vi.fn(),
   pluginResolve: vi.fn(),
   recordMusicSuccess: vi.fn(),
+  songCache: { enabled: false },
+  cacheLookup: vi.fn(),
+  cacheFetch: vi.fn(),
   consume: vi.fn(),
   plugins: [] as PluginInfo[],
   playerSettings: { songLevel: "hq", allowTrialPlay: false, preferPluginSource: false },
@@ -30,7 +33,7 @@ vi.mock("@/stores/settings", () => ({
   useSettingsStore: () => ({
     preset: { skipKeywordsSongs: false, skipTrackKeywords: [] },
     player: mocks.playerSettings,
-    system: { cache: { songCache: { enabled: false } }, player: mocks.systemPlayer },
+    system: { cache: { songCache: mocks.songCache }, player: mocks.systemPlayer },
     lyric: { cjkTransform: "none" },
   }),
 }));
@@ -62,7 +65,6 @@ vi.mock("@/services/lyric/loader", () => ({
 }));
 vi.mock("@/services/coverLoader", () => ({ loadCoverForTrack: vi.fn() }));
 vi.mock("@/services/abLoop", () => ({ reset: vi.fn() }));
-vi.mock("@/services/cacheScheduler", () => ({ cancel: vi.fn(), schedule: vi.fn() }));
 vi.mock("@/services/deviceVolume", () => ({ getDeviceVolume: vi.fn(), setDeviceVolume: vi.fn() }));
 vi.mock("@/composables/useFavorite", () => ({ useFavorite: vi.fn() }));
 vi.mock("@/composables/useToast", () => ({
@@ -101,6 +103,7 @@ beforeEach(async () => {
   vi.useFakeTimers();
   mocks.playerSettings.songLevel = "hq";
   mocks.playerSettings.preferPluginSource = false;
+  mocks.songCache.enabled = false;
   mocks.consume.mockReturnValue(null);
   mocks.systemPlayer.autoPlay = false;
   mocks.plugins = [];
@@ -117,6 +120,7 @@ beforeEach(async () => {
         stop: mocks.stop,
       },
       download: { lookup: async () => null },
+      cache: { song: { lookup: mocks.cacheLookup, fetch: mocks.cacheFetch } },
       plugins: { resolveUrl: mocks.pluginResolve },
       nowPlaying: { update: vi.fn() },
     },
@@ -554,6 +558,39 @@ describe("插件优先按实际解码音质换源", () => {
     expect(mocks.warning).toHaveBeenCalledExactlyOnceWith("player.qualityFallback");
     expect(mocks.recordMusicSuccess).toHaveBeenCalledExactlyOnceWith("b");
   });
+
+  it.each([true, false])(
+    "插件优先 %s 时，首次播放无损满 20 秒写入实际档位，再次点播放本地",
+    async (prefer) => {
+      mocks.songCache.enabled = true;
+      mocks.playerSettings.songLevel = "hi-res";
+      mocks.playerSettings.preferPluginSource = prefer;
+      qualities.c = mp3;
+      qualities.official = lossless;
+      const files = new Map<string, string>();
+      mocks.cacheLookup.mockImplementation(async (key: string) => files.get(key) ?? null);
+      mocks.cacheFetch.mockImplementation(async (key: string) => files.set(key, "cache/next.flac"));
+      const scheduler = await import("@/services/cacheScheduler");
+      await player.playAtIndex(1);
+      scheduler.tick(19_999);
+      expect(mocks.cacheFetch).not.toHaveBeenCalled();
+      scheduler.tick(20_000);
+      expect(mocks.cacheFetch).toHaveBeenCalledExactlyOnceWith(
+        "o:netease:next:lossless",
+        "netease",
+        expect.any(String),
+        undefined,
+        undefined,
+      );
+      await player.playAtIndex(0);
+      mocks.pluginResolve.mockClear();
+      mocks.request.mockClear();
+      await player.playAtIndex(1);
+      expect(status.currentSource).toBe("cache/next.flac");
+      expect(mocks.pluginResolve).not.toHaveBeenCalled();
+      expect(mocks.request).not.toHaveBeenCalled();
+    },
+  );
 
   it("插件只有 MP3 时仍尝试内置无损音源", async () => {
     qualities.b = mp3;

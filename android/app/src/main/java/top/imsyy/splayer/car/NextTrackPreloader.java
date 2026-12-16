@@ -201,6 +201,7 @@ final class NextTrackPreloader implements Player.Listener, PreloadManagerListene
         handler.post(() -> {
             if (released || !generation.equals(version) || pending == null || target == null
                 || !target.mediaId.equals(item.mediaId)) return;
+            resolver.markPrepared(target.localConfiguration.customCacheKey);
             manager.reset();
             pending.complete(JSONObject.NULL);
             pending = null;
@@ -217,13 +218,14 @@ final class NextTrackPreloader implements Player.Listener, PreloadManagerListene
             if (released || !generation.equals(version) || pending == null || target == null
                 || !target.mediaId.equals(error.mediaItem.mediaId)) return;
             String key = target.localConfiguration.customCacheKey;
-            unavailable.add(target.mediaId);
-            resolver.invalidate(key);
-            resolver.markPreloadFailure(key);
-            playableIndex = fallbackIndex;
+            boolean skip = resolver.markPreloadFailure(key);
             manager.reset();
-            pending.complete(following(fallbackIndex));
-            target = null;
+            if (skip) {
+                unavailable.add(target.mediaId);
+                playableIndex = fallbackIndex;
+                target = null;
+            }
+            pending.complete(skip ? following(fallbackIndex) : JSONObject.NULL);
             pending = null;
         });
     }

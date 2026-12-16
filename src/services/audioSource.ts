@@ -1,6 +1,6 @@
 import type { AudioQuality, Track } from "@shared/types/player";
 import { isPlatform as isOnlinePlatform } from "@shared/types/platform";
-import { getQualityLevel, type QualityLevel } from "@/utils/quality";
+import { canCacheQuality, getQualityLevel, type QualityLevel } from "@/utils/quality";
 import { streamingSourceForTrack } from "@shared/utils/streamingSource";
 import { useSettingsStore } from "@/stores/settings";
 import { usePluginsStore } from "@/stores/plugins";
@@ -26,6 +26,8 @@ export interface ResolveTrackSourceOptions {
   skipDownloaded?: boolean;
   /** 后台已确认需要在线选源时不重复读取缓存 */
   skipCache?: boolean;
+  /** 已有无损缓存，后台只补查真实 Hi-Res */
+  hiResOnly?: boolean;
   /** 取消后台解析，停止后续插件请求 */
   signal?: AbortSignal;
   /** 将解析失败原因交给播放流程，供提示和跳曲决策使用 */
@@ -100,6 +102,8 @@ export interface ResolvedTrackSource {
   /** 再次打开音源前应刷新地址的时间戳，单位为毫秒 */
   refreshAt?: number;
   fromCache: boolean;
+  /** 请求 Hi-Res 时可立即播放的完整无损缓存 */
+  losslessFallback?: boolean;
   provider: "local" | "download" | "cache" | "streaming" | "official" | "plugin" | "trial";
   pluginId?: string;
   /** 后台已完成候选比较时记录真实音质，切歌时复用选择结果 */
@@ -182,8 +186,13 @@ export const resolveTrackSource = async (
   const cacheKey = cacheKeyForTrack(track, songLevel);
   const cacheEnabled = settings.system.cache?.songCache?.enabled === true && cacheKey !== null;
   if (cacheEnabled && !options.skipCache) {
-    const cached = await window.api.cache.song.lookup(cacheKey!);
+    const cached = await window.api.cache.song.lookup(cacheKey);
     if (cached) return { source: cached, fromCache: true, provider: "cache" };
+    if (songLevel === "hi-res" && isOnlinePlatform(track.source) && !options.signal?.aborted) {
+      const lossless = await window.api.cache.song.lookup(cacheKeyForTrack(track, "lossless")!);
+      if (lossless)
+        return { source: lossless, fromCache: true, provider: "cache", losslessFallback: true };
+    }
   }
   // 流媒体
   if (track.source === "streaming") {
@@ -226,6 +235,11 @@ export const resolveTrackSource = async (
         reportLoadError(resolved.errorCode, options);
         return null;
       }
+      if (
+        options.hiResOnly &&
+        (resolved.isTrial || getQualityLevel(resolved.verifiedQuality) !== "hi-res")
+      )
+        return null;
       const url = resolved.url;
       const result: ResolvedTrackSource = {
         source: url,
@@ -239,12 +253,18 @@ export const resolveTrackSource = async (
         result.cacheRequest = async (preloadId, signal, quality, progressive) => {
           if (signal?.aborted) return null;
           if (resolved.refreshAt != null && resolved.refreshAt <= Date.now()) return null;
+          let actual =
+            quality ?? (resolved.verifiedQuality && getQualityLevel(resolved.verifiedQuality));
+          // 内置接口可能只返回地址，预载还没有前台解码信息
+          if (!actual && songLevel === "hi-res") {
+            const info = await window.api.player.probeSource(url).catch(() => null);
+            if (signal?.aborted || !info?.success || !info.data) return null;
+            actual = getQualityLevel(info.data);
+          }
+          actual ??= songLevel;
+          if (!canCacheQuality(songLevel, actual)) return null;
           return window.api.cache.song.fetch(
-            cacheKeyForTrack(
-              track,
-              quality ??
-                (resolved.verifiedQuality ? getQualityLevel(resolved.verifiedQuality) : songLevel),
-            )!,
+            cacheKeyForTrack(track, actual)!,
             track.source,
             url,
             preloadId,

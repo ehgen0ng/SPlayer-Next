@@ -174,6 +174,88 @@ describe("下一曲真实预载", () => {
     });
   });
 
+  describe("已有完整无损缓存时后台补查 Hi-Res", () => {
+    const cached = {
+      source: "cache/lossless",
+      provider: "cache",
+      fromCache: true,
+      losslessFallback: true,
+    };
+    const upgrade = {
+      source: "https://music/hi-res",
+      provider: "plugin",
+      verifiedQuality: { codec: "flac", bitsPerSample: 24 },
+      cacheRequest: vi.fn(),
+    };
+
+    beforeEach(() => {
+      mocks.settings.player.songLevel = "hi-res";
+      mocks.resolve.mockResolvedValueOnce(cached);
+      upgrade.cacheRequest.mockReset().mockResolvedValue("cache-stream://hi-res");
+    });
+
+    it("补查期间切歌立即交接已有文件，取消补查并忽略迟到的结果", async () => {
+      const pending = Promise.withResolvers<typeof upgrade>();
+      mocks.resolve.mockReturnValueOnce(pending.promise);
+      const preloader = await import("./nextTrackPreloader");
+      preloader.scheduleNextTrackPreload();
+      await flushPromises();
+      const options = mocks.resolve.mock.calls[1][1];
+      expect(options).toMatchObject({
+        waitForAll: true,
+        hiResOnly: true,
+        skipDownloaded: true,
+        skipCache: true,
+        silent: true,
+      });
+      const result = preloader.consumePreloadedTrack(mocks.candidate.track as Track);
+      expect(result?.source).toEqual(cached);
+      expect(result?.selection).toBeUndefined();
+      expect(options.signal.aborted).toBe(true);
+      pending.resolve(upgrade);
+      await flushPromises();
+      expect(upgrade.cacheRequest).not.toHaveBeenCalled();
+      expect(mocks.prepare).not.toHaveBeenCalled();
+    });
+
+    it.each(["没有更高音质", "下载失败", "解码失败", "槽位尚未就绪"])(
+      "%s 时仍可播放无损，不能跳曲",
+      async (failure) => {
+        mocks.resolve.mockResolvedValueOnce(failure === "没有更高音质" ? null : upgrade);
+        if (failure === "下载失败")
+          upgrade.cacheRequest.mockRejectedValueOnce(new Error("下载失败"));
+        if (failure === "解码失败") mocks.prepare.mockRejectedValueOnce(new Error("解码失败"));
+        if (failure === "槽位尚未就绪") mocks.prepare.mockResolvedValueOnce({ ready: false });
+        const preloader = await import("./nextTrackPreloader");
+        preloader.scheduleNextTrackPreload();
+        await flushPromises();
+        expect(preloader.getPreloadPlaybackIndex()).toBeUndefined();
+        const result = preloader.consumePreloadedTrack(mocks.candidate.track as Track);
+        expect(result?.source).toEqual(cached);
+        expect(result?.cacheLeaseId).toBeUndefined();
+        expect(mocks.resolve).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    it.each([false, true])("Hi-Res 解码就绪为 %s 时交接正确的文件和租约", async (ready) => {
+      const prepared = Promise.withResolvers<{ ready: boolean }>();
+      mocks.resolve.mockResolvedValueOnce(upgrade);
+      mocks.prepare.mockReturnValueOnce(prepared.promise);
+      const preloader = await import("./nextTrackPreloader");
+      preloader.scheduleNextTrackPreload();
+      await flushPromises();
+      if (ready) prepared.resolve({ ready: true });
+      await flushPromises();
+      const result = preloader.consumePreloadedTrack(mocks.candidate.track as Track);
+      expect(result?.source?.source).toBe(ready ? "cache-stream://hi-res" : cached.source);
+      expect(Boolean(result?.preparedId)).toBe(ready);
+      expect(Boolean(result?.cacheLeaseId)).toBe(ready);
+      if (!ready) prepared.resolve({ ready: true });
+      await flushPromises();
+      expect(preloader.consumePreloadedTrack(mocks.candidate.track as Track)).toBeNull();
+    });
+  });
+
   it("共用已选链接，缓存未完成时交接链接并让下载继续", async () => {
     mocks.settings.player.preferPluginSource = true;
     mocks.settings.player.songLevel = "lossless";

@@ -275,6 +275,37 @@ describe("插件音源优先级", () => {
       },
     );
 
+    it("补查 Hi-Res 仍同时启动六个插件的三个平台候选，同一地址只探测一次", async () => {
+      const hold = Promise.withResolvers<{ url: string }>();
+      const plugin = mocks.plugins[0];
+      mocks.plugins = Array.from({ length: 6 }, (_, i) => ({
+        ...plugin,
+        manifest: { ...plugin.manifest, id: "upgrade-" + i },
+      }));
+      mocks.searchSongs.mockImplementation(async (platform) => ({
+        items: [platform === "netease" ? wy : kg],
+      }));
+      mocks.pluginResolve.mockReturnValue(hold.promise);
+      const selection = resolveTrackSource(original, {
+        quality: "hi-res",
+        waitForAll: true,
+        hiResOnly: true,
+        skipDownloaded: true,
+        skipCache: true,
+      });
+      try {
+        await vi.waitFor(() => expect(mocks.pluginResolve).toHaveBeenCalledTimes(18));
+        expect(mocks.searchSongs).toHaveBeenCalledTimes(2);
+        expect(mocks.pluginResolve.mock.calls.every(([args]) => args.quality === "hi-res")).toBe(
+          true,
+        );
+      } finally {
+        hold.resolve({ url: "same" });
+      }
+      expect(await selection).toMatchObject({ verifiedQuality: full });
+      expect(mocks.probe).toHaveBeenCalledExactlyOnceWith("same");
+    });
+
     it("预载转前台直接复用网易云的达标音源，不重复跨平台搜索和探测", async () => {
       const slow = Promise.withResolvers<{ url: string }>();
       const foreground = new AbortController();
@@ -634,6 +665,94 @@ describe("插件音源优先级", () => {
     });
   });
 
+  it.each([
+    ["netease", "o:netease:song-mid"],
+    ["qqmusic", "o:qqmusic:v2:song-mid"],
+    ["kugou", "o:kugou:song-mid:extra"],
+  ] as const)("%s 点播 Hi-Res 可直接复用同曲无损，保留平台缓存身份", async (source, prefix) => {
+    mocks.settings.system.cache.songCache.enabled = true;
+    mocks.cacheLookup.mockResolvedValueOnce(null).mockResolvedValueOnce("cache/lossless");
+    const song = { ...track, source, extId: "extra" };
+    expect(await resolveTrackSource(song, { quality: "hi-res" })).toMatchObject({
+      source: "cache/lossless",
+      provider: "cache",
+      losslessFallback: true,
+    });
+    expect(mocks.cacheLookup.mock.calls).toEqual([[`${prefix}:hi-res`], [`${prefix}:lossless`]]);
+    expect(mocks.pluginResolve).not.toHaveBeenCalled();
+    expect(mocks[source]).not.toHaveBeenCalled();
+    expect(mocks.probe).not.toHaveBeenCalled();
+  });
+
+  it.each(["hi-res", "lossless", "hq", "sq", "lq"] as const)(
+    "%s 精确命中直接返回，不触发补查",
+    async (quality) => {
+      mocks.settings.system.cache.songCache.enabled = true;
+      mocks.cacheLookup.mockResolvedValueOnce("cache/exact");
+      const result = await resolveTrackSource(track, { quality, waitForAll: true });
+      expect(result?.source).toBe("cache/exact");
+      expect(result?.losslessFallback).toBeUndefined();
+      expect(mocks.cacheLookup).toHaveBeenCalledExactlyOnceWith(`o:qqmusic:v2:song-mid:${quality}`);
+      expect(mocks.pluginResolve).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["lossless", "hq", "sq", "lq"] as const)(
+    "%s 未命中时不再查询更低档缓存",
+    async (quality) => {
+      mocks.settings.system.cache.songCache.enabled = true;
+      await resolveTrackSource(track, { quality });
+      expect(mocks.cacheLookup).toHaveBeenCalledExactlyOnceWith(`o:qqmusic:v2:song-mid:${quality}`);
+      expect(mocks.pluginResolve).toHaveBeenCalled();
+    },
+  );
+
+  it("补查拒绝伪 Hi-Res，不再请求较低档位或重复查询本地文件", async () => {
+    mocks.settings.system.cache.songCache.enabled = true;
+    mocks.probe.mockResolvedValue({ success: true, data: { codec: "flac", bitsPerSample: 16 } });
+    const result = await resolveTrackSource(track, {
+      quality: "hi-res",
+      waitForAll: true,
+      hiResOnly: true,
+      skipDownloaded: true,
+      skipCache: true,
+      silent: true,
+    });
+    expect(result).toBeNull();
+    expect(mocks.cacheLookup).not.toHaveBeenCalled();
+    expect(mocks.lookup).not.toHaveBeenCalled();
+    expect(mocks.pluginResolve).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ quality: "hi-res" }),
+    );
+    expect(mocks.qqmusic).toHaveBeenCalledExactlyOnceWith(track, "hi-res");
+    expect(mocks.cacheFetch).not.toHaveBeenCalled();
+  });
+
+  it("补查时内置接口必须探测到真实 Hi-Res 才能替换无损", async () => {
+    mocks.settings.player.preferPluginSource = false;
+    mocks.settings.system.cache.songCache.enabled = true;
+    const options = {
+      quality: "hi-res",
+      waitForAll: true,
+      hiResOnly: true,
+      skipCache: true,
+    } as const;
+    mocks.probe.mockResolvedValueOnce({ success: true, data: { codec: "mp3", bitRate: 320000 } });
+    expect(await resolveTrackSource(track, options)).toBeNull();
+    const upgraded = await resolveTrackSource(track, options);
+    await upgraded?.cacheRequest?.("slot");
+    expect(mocks.cacheFetch.mock.calls[0][0]).toBe("o:qqmusic:v2:song-mid:hi-res");
+  });
+
+  it("无损以下的在线降档仍然可以播放，但不写入缓存", async () => {
+    mocks.settings.system.cache.songCache.enabled = true;
+    mocks.probe.mockResolvedValue({ success: true, data: { codec: "mp3", bitRate: 320000 } });
+    const resolved = await resolveTrackSource(track, { quality: "hi-res", waitForAll: true });
+    expect(resolved?.source).toBe("https://plugin/song");
+    await resolved?.cacheRequest?.("slot");
+    expect(mocks.cacheFetch).not.toHaveBeenCalled();
+  });
+
   it("预载降级结果按实际音质写缓存，不污染 Hi-Res 缓存键", async () => {
     mocks.settings.system.cache.songCache.enabled = true;
     const resolved = await resolveTrackSource(track, { quality: "hi-res" });
@@ -645,6 +764,20 @@ describe("插件音源优先级", () => {
       "slot",
       undefined,
     );
+  });
+
+  it("内置接口未给出音质时预载写入前补验，探测失败仍保留播放地址", async () => {
+    mocks.settings.player.preferPluginSource = false;
+    mocks.settings.system.cache.songCache.enabled = true;
+    mocks.probe
+      .mockResolvedValueOnce({ success: true, data: { codec: "flac", bitsPerSample: 16 } })
+      .mockRejectedValueOnce(new Error("探测失败"));
+    const result = await resolveTrackSource(track, { quality: "hi-res", waitForAll: true });
+    expect(result?.provider).toBe("official");
+    await result?.cacheRequest?.("slot");
+    expect(mocks.cacheFetch.mock.calls[0][0]).toBe("o:qqmusic:v2:song-mid:lossless");
+    expect(await result?.cacheRequest?.("retry")).toBeNull();
+    expect(mocks.cacheFetch).toHaveBeenCalledOnce();
   });
 
   it("后台继续比较候选时跳过已确认未命中的下载和缓存查询", async () => {

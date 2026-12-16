@@ -20,6 +20,8 @@ export interface OnlineSourceHost {
 }
 
 export interface OnlineSourceOptions {
+  /** 已有无损缓存时仅补查 Hi-Res，不向低档发起请求 */
+  hiResOnly?: boolean;
   /** 后台预缓存等待同档全部候选择优 */
   waitForAll?: boolean;
   /** 触发时将本次预载转为前台选源，独立于取消信号 */
@@ -319,7 +321,11 @@ export const resolvePlaybackOnline = async (
     ) {
       const official = await resolveOfficialUrl(host, track, quality);
       if (signal.aborted) return cancelled;
-      if (official.ok && !official.isTrial) return official;
+      if (official.ok && !official.isTrial) {
+        if (!options.hiResOnly) return official;
+        const info = await probe(official.url);
+        return info.success && info.data ? { ...official, verifiedQuality: info.data } : cancelled;
+      }
       fallback = official;
     }
 
@@ -329,7 +335,8 @@ export const resolvePlaybackOnline = async (
       while (!signal.aborted) {
         const result = await resolveByPlugin(host, track, quality, [...skipped], signal);
         if (!result.ok) return fallback ?? result;
-        if (!settings.verifySourceArtist && !settings.verifySourceDuration) return result;
+        if (!options.hiResOnly && !settings.verifySourceArtist && !settings.verifySourceDuration)
+          return result;
         const info = await probe(result.url).catch(() => null);
         if (signal.aborted) return cancelled;
         if (
@@ -364,6 +371,7 @@ export const resolvePlaybackOnline = async (
     const selected = await selectAudioSource(
       quality,
       async (attempt) => {
+        if (options.hiResOnly && attempt.quality !== "hi-res") return null;
         if (attempt.candidateId === undefined) {
           if (!settings.preferPluginSource || options.skipOfficialOnline) return null;
           const official = await resolveOfficialUrl(host, track, attempt.quality);

@@ -49,7 +49,7 @@ import { extractColorFromUrl } from "@/utils/color";
 import { handleError, isSkippableError } from "@/utils/errors";
 import { ErrorCode } from "@shared/types/errors";
 import { isPlatform } from "@shared/types/platform";
-import { getQualityLevel, QUALITY_LABELS, QUALITY_ORDER } from "@/utils/quality";
+import { canCacheQuality, getQualityLevel, QUALITY_LABELS, QUALITY_ORDER } from "@/utils/quality";
 import { shouldSkipKeywordTrack } from "@/utils/preset/skipKeywords";
 import { toast } from "@/composables/useToast";
 import i18n from "@/i18n";
@@ -450,10 +450,21 @@ const loadTrackSourceWithFallback = async (
         markRetryableSourceFailure(resolved, retry);
         continue;
       }
-      if (result.ok && (verify || (transitionResult && resolved.verifiedQuality))) {
+      if (result.ok) {
         const actual = getQualityLevel(result.quality);
-        if (QUALITY_ORDER.indexOf(actual) < QUALITY_ORDER.indexOf(requested)) {
-          resolved = { ...resolved, cacheRequest: undefined };
+        const cacheRequest = resolved.cacheRequest;
+        if (cacheRequest && isPlatform(track.source) && result.quality) {
+          resolved = {
+            ...resolved,
+            cacheRequest: canCacheQuality(requested, actual)
+              ? () => cacheRequest(undefined, undefined, actual)
+              : undefined,
+          };
+        }
+        if (
+          (verify || (transitionResult && resolved.verifiedQuality)) &&
+          QUALITY_ORDER.indexOf(actual) < QUALITY_ORDER.indexOf(requested)
+        ) {
           toast.warning(
             i18n.global.t("player.qualityFallback", {
               requested: QUALITY_LABELS[requested],
@@ -461,8 +472,6 @@ const loadTrackSourceWithFallback = async (
             }),
           );
         }
-      }
-      if (result.ok) {
         if (resolved.pluginId && (resolved.provider === "plugin" || resolved.verifiedQuality))
           usePluginsStore().recordMusicSuccess(resolved.pluginId);
         return { status: "loaded", source: resolved };

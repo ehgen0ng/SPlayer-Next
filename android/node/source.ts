@@ -1,6 +1,6 @@
 import type { AudioSourceProbe, IpcResponse, Track } from "@shared/types/player";
 import type { AudioSourcePreferences } from "@shared/types/audioSource";
-import { getQualityLevel, type QualityLevel } from "@/utils/quality";
+import { canCacheQuality, getQualityLevel, type QualityLevel } from "@/utils/quality";
 import { resolvePlaybackOnline, type OnlineSourceHost } from "@/services/onlineSource";
 import { fetchLoginStatus } from "@/apis/login/netease";
 import { NeteaseApiError } from "@/apis/netease";
@@ -39,6 +39,7 @@ nativeEvents.on("android:serviceStopped", () => {
  * @param preferences - 原生持久化的前台选源偏好
  * @param requestId - 原生加载请求标识，用于取消迟到结果
  * @param waitForAll - 后台择优，在原生切歌接管后改为前台等待策略
+ * @param hiResOnly - 已有完整无损文件时只补查 Hi-Res
  * @returns 可播放地址及实际提供方，后台选源失败时将本轮失败原因交给原生队列
  */
 export const resolvePlaybackSource = async (
@@ -47,6 +48,7 @@ export const resolvePlaybackSource = async (
   preferences: AudioSourcePreferences,
   requestId: string,
   waitForAll = false,
+  hiResOnly = false,
 ) => {
   if (!["plugin", "netease", "qqmusic", "kugou"].includes(track.source)) {
     throw new Error("安卓车机只支持在线音源");
@@ -95,16 +97,29 @@ export const resolvePlaybackSource = async (
       track,
       quality,
       (url) => invokeNative<IpcResponse<AudioSourceProbe>>("player:probeSource", url),
-      { signal: abort.signal, waitForAll, foregroundSignal: foreground?.signal },
+      { signal: abort.signal, waitForAll, foregroundSignal: foreground?.signal, hiResOnly },
     );
     if (abort.signal.aborted) throw new Error("音源解析已取消");
     if (!result.ok) {
       if (foreground && !foreground.signal.aborted) return result;
       throw new Error(result.errorCode);
     }
+    let verified = result.verifiedQuality;
+    if (!verified && !result.isTrial && quality === "hi-res" && !hiResOnly) {
+      const info = await invokeNative<IpcResponse<AudioSourceProbe>>(
+        "player:probeSource",
+        result.url,
+      ).catch(() => null);
+      if (abort.signal.aborted) throw new Error("音源解析已取消");
+      if (info?.success) verified = info.data;
+    }
+    const cacheQuality = verified ? getQualityLevel(verified) : quality;
+    if (hiResOnly && (result.isTrial || !verified || cacheQuality !== "hi-res"))
+      return { ok: false } as const;
     return {
       ...result,
-      cacheQuality: result.verifiedQuality ? getQualityLevel(result.verifiedQuality) : quality,
+      cacheQuality,
+      cacheable: (quality !== "hi-res" || !!verified) && canCacheQuality(quality, cacheQuality),
     };
   } finally {
     if (selections.get(requestId)?.abort === abort) selections.delete(requestId);
